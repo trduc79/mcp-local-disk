@@ -28,8 +28,7 @@ def make_src(tmp_path, version="9.9.9", extra=None):
         origin = os.path.join(REPO if n in tu.DEPS_FILES else SRC, n)
         if os.path.exists(origin):
             shutil.copy(origin, tu.target(str(proj), n))
-    agent = proj / "src" / "prod_agent.py"
-    agent.write_text(agent.read_text().replace('AGENT_VERSION = "0.5.0"', 'AGENT_VERSION = "%s"' % version))
+    (proj / "src" / "BUILD_VERSION").write_text(version)   # stands in for the git hash (tmp folder is no repo)
     for n, text in (extra or {}).items():
         open(tu.target(str(proj), n), "w").write(text)
     return proj
@@ -74,7 +73,7 @@ def test_build_deploy_roundtrip(tmp_path, key):
     out = tu.deploy(pkg["path"], str(prod), expected_sha256=pkg["sha256"])
     assert out["restart"] is True and out["agent_version"] == "9.9.9" and out["uv_sync"]["exit_code"] == 0
     assert "prod_agent.py" in out["files_replaced"] and "talkdisk_ops.py" in out["files_replaced"]
-    assert (prod / "src" / "prod_agent.py").read_text().count('AGENT_VERSION = "9.9.9"') == 1
+    assert (prod / "src" / "BUILD_VERSION").read_text() == "9.9.9"
     assert tu.installed_info(str(prod))["agent_version"] == "9.9.9"
     # same package again: nothing to replace
     again = tu.deploy(pkg["path"], str(prod))
@@ -249,7 +248,7 @@ def test_agent_update_job_deploys_and_requests_restart(env, key, tmp_path):
     """Run the real op in a subprocess against a copy of the code, as the agent does."""
     live = make_prod(tmp_path)
     for n in ("talkdisk_ops.py", "talkdisk_common.py", "talkdisk_sql.py", "talkdisk_update.py", "talkdisk_cron.py",
-              "talkdisk_metrics.py", "talkdisk_prod.py"):
+              "talkdisk_metrics.py", "talkdisk_prod.py", "talkdisk_version.py"):
         (live / "src").mkdir(exist_ok=True)
         shutil.copy(os.path.join(SRC, n), live / "src" / n)
     pkg = tu.build(str(make_src(tmp_path, "7.7.7")), tu.updates_dir(env.root))
@@ -263,7 +262,7 @@ def test_agent_update_job_deploys_and_requests_restart(env, key, tmp_path):
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert data["restart"] is True and data["agent_version"] == "7.7.7"
-    assert 'AGENT_VERSION = "7.7.7"' in (live / "src" / "prod_agent.py").read_text()
+    assert (live / "src" / "BUILD_VERSION").read_text() == "7.7.7"
 
 
 def test_agent_exits_with_restart_code_after_a_successful_update(env, key, tmp_path, monkeypatch):
@@ -287,3 +286,10 @@ def test_agent_exits_with_restart_code_after_a_successful_update(env, key, tmp_p
                                              "ttl_sec": 3600, "args": {"package": "talkdisk-1-abc.zip"}})
     agent2.process_inbox()
     assert agent2.restart_requested is False
+
+
+def test_version_is_ten_char_git_hash():
+    import subprocess
+    import talkdisk_version
+    full = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip()
+    assert talkdisk_version.git_hash(REPO) == full[:10] and len(full[:10]) == 10

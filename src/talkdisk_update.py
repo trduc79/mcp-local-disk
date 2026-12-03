@@ -40,6 +40,7 @@ import zipfile
 
 import talkdisk_common as tc
 import talkdisk_sql
+import talkdisk_version
 
 KEY_ENV = "TALKDISK_UPDATE_KEY"
 MIN_KEY_LEN = 32
@@ -55,8 +56,8 @@ RESTART_EXIT_CODE = 75                       # prod_agent exits with this; start
 DEPS_FILES = ("pyproject.toml", "uv.lock")
 # The only files a package may carry (code + dependency files). Everything else is rejected.
 PACKAGE_FILES = (
-    "prod_agent.py", "talkdisk_common.py", "talkdisk_cron.py", "talkdisk_metrics.py", "talkdisk_ops.py",
-    "talkdisk_prod.py", "talkdisk_sql.py", "talkdisk_update.py", "talkdisk_web.py",
+    "BUILD_VERSION", "prod_agent.py", "talkdisk_common.py", "talkdisk_cron.py", "talkdisk_metrics.py", "talkdisk_ops.py",
+    "talkdisk_prod.py", "talkdisk_sql.py", "talkdisk_update.py", "talkdisk_version.py", "talkdisk_web.py",
     "pyproject.toml", "uv.lock",
 )
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.zip$")
@@ -107,9 +108,8 @@ def _sha256(data):
 
 
 def _agent_version(project_dir):
-    with open(target(project_dir, "prod_agent.py"), encoding="utf-8") as fh:
-        m = re.search(r'^AGENT_VERSION\s*=\s*"([^"]+)"', fh.read(), re.M)
-    return m.group(1) if m else "unknown"
+    """First 10 chars of the git hash of project_dir (or the BUILD_VERSION stamp of an installed tree)."""
+    return talkdisk_version.current(project_dir)
 
 
 # ------------------------------------------------------------------ DEV: build
@@ -130,9 +130,13 @@ def build(project_dir, out_dir, key=None, created_at=None):
         if len(data) > MAX_FILE_BYTES:
             raise UpdateError("%s is larger than %d bytes" % (name, MAX_FILE_BYTES))
         files[name] = data
+    version = _agent_version(project_dir)
+    if version == talkdisk_version.UNKNOWN:
+        raise UpdateError("cannot determine the git hash of %s (not a git checkout?)" % project_dir)
+    files[talkdisk_version.STAMP] = version.encode("utf-8")
     layout = tc.LAYOUT_VERSION
     manifest = {"format": FORMAT, "created_at": created_at or tc.utcnow_iso(),
-                "agent_version": _agent_version(project_dir), "layout": layout,
+                "agent_version": version, "layout": layout,
                 "files": {n: _sha256(d) for n, d in sorted(files.items())}}
     mbytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
     digest = _sha256(mbytes)[:12]

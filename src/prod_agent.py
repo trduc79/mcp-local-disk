@@ -52,10 +52,11 @@ import talkdisk_cron
 import talkdisk_ops
 import talkdisk_sql
 import talkdisk_update
+import talkdisk_version
 import talkdisk_web   # PROD dashboard's local snapshot (snapshot_loop)
 
 AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
-AGENT_VERSION = "0.5.0"
+AGENT_VERSION = talkdisk_version.current(tc.PROJECT_DIR)   # git hash (10 chars); PROD reads src/BUILD_VERSION
 STATUS_BY_EXIT = {
     talkdisk_ops.EXIT_OK: "ok",
     talkdisk_ops.EXIT_NOT_MET: "not_met",
