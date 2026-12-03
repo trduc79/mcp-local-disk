@@ -29,6 +29,7 @@ import talkdisk_common as tc  # noqa: E402
 import talkdisk_databricks as tdb  # noqa: E402
 import talkdisk_metrics  # noqa: E402
 import talkdisk_ops  # noqa: E402
+import talkdisk_sql  # noqa: E402
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_WAIT = 240  # keep each tool call well under the harness's MCP call timeout
@@ -324,6 +325,7 @@ def start_responder():
 
 
 def main():
+    talkdisk_sql.load_env_file()  # DEV .env (TALKDISK_ROOT, TALKDISK_DATABRICKS_*, ...); real env wins
     start_responder()
     for line in sys.stdin:
         line = line.strip()

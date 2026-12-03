@@ -149,6 +149,7 @@ The server is `mcp_server.py`. It uses stdio and only the standard library, and 
 | Variable | Value |
 |---|---|
 | `TALKDISK_ROOT` | the shared folder as DEV sees it (`/mnt/c/talkdisk`) |
+| `.env` | optional on DEV, required on PROD: copy `.env.example` to `.env` next to the code and fill in that machine's section (SHARED / DEV / PROD). The MCP server loads it at start; real environment variables win |
 | `TALKDISK_DATA_DIR` | optional: folder for the local SQLite DBs and logs (default `<project>/.talkdisk`, gitignored) |
 | `TALKDISK_DB` | optional: the audit/ID database file (default `<data dir>/jobs.db`) |
 
