@@ -102,6 +102,7 @@ Results are deleted from the share after 1 day, so something must sync at least 
 
 **PROD** (in the RDP session where `\\tsclient\Z` is mapped):
 
+0. No GitHub or PyPI on PROD? Run `python3 src/dev_client.py bundle --python 3.12` on DEV: it writes one zip with the code and all wheels into `<share>/bundles/`; extract it on PROD and run `install.cmd` (see [docs/SETUP.md](docs/SETUP.md) section 1.1). Otherwise:
 1. Copy the `src` folder (with `prod_agent.py`, `talkdisk_*.py` and `cleanup.py`), `pyproject.toml`, `uv.lock` and `start_prod_agent.cmd` to a local folder, for example `C:\talkdisk-agent`.
 2. Copy `.env.example` to `C:\talkdisk-agent\.env` and fill it in: SQL credentials per host, `TALKDISK_FILE_ROOTS`, `TALKDISK_BLOB_ACCOUNTS`. Never place it on the share.
 3. Install the packages and log in:

@@ -57,7 +57,7 @@ DEPS_FILES = ("pyproject.toml", "uv.lock")
 PACKAGE_FILES = (
     "prod_agent.py", "talkdisk_common.py", "talkdisk_cron.py", "talkdisk_metrics.py", "talkdisk_ops.py",
     "talkdisk_prod.py", "talkdisk_sql.py", "talkdisk_update.py",
-    "pyproject.toml", "uv.lock", ".python-version",
+    "pyproject.toml", "uv.lock",
 )
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.zip$")
 

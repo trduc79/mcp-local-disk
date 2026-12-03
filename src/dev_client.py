@@ -37,6 +37,7 @@ import talkdisk_common as tc
 import talkdisk_cron
 import talkdisk_metrics
 import talkdisk_ops
+import talkdisk_bundle
 import talkdisk_update
 
 
@@ -470,6 +471,9 @@ def main():
     ap.add_argument("--db", help="local SQLite job-ID DB (or env %s)" % tc.DB_ENV)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ops", help="list the operations prod accepts")
+    p = sub.add_parser("bundle", help="build an offline install bundle for prod: code + all wheels (no GitHub/PyPI on prod)")
+    p.add_argument("--python", default="3.12", help="prod's Python minor version (default 3.12)")
+    p.add_argument("--platform", default="win_amd64", choices=sorted(talkdisk_bundle.PLATFORMS))
     p = sub.add_parser("update", help="build + sign a code package and have prod deploy it and restart")
     p.add_argument("--force", action="store_true", help="allow a package older than the installed one")
     p.add_argument("--note", default="")
@@ -543,6 +547,11 @@ def main():
             res = set_queue(root, a.id, "priority" if a.cmd == "promote" else "normal", a.timeout)
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
+        if a.cmd == "bundle":
+            res = talkdisk_bundle.build_bundle(tc.PROJECT_DIR, os.path.join(root, talkdisk_bundle.BUNDLES),
+                                               a.python, a.platform)
+            print(json.dumps(res, indent=2))
+            return 0
         if a.cmd == "update":
             job_id, pkg = update_prod(root, force=a.force, note=a.note, db=a.db)
             sys.stderr.write("[talkdisk] package %s (agent %s) submitted as id=%d\n" % (
@@ -606,7 +615,7 @@ def main():
             return 0
         args = parse_kv(a.kv, a.args_json, a.code, a.file)
         job_id = submit(root, a.op, args, a.timeout, a.ttl, a.note, a.db)
-    except (ValueError, talkdisk_cron.CronError) as exc:  # OpRejected is a ValueError
+    except (ValueError, talkdisk_cron.CronError, talkdisk_bundle.BundleError) as exc:  # OpRejected is a ValueError
         sys.stderr.write("[talkdisk] %s: %s\n" % (type(exc).__name__, exc))
         return 2
 

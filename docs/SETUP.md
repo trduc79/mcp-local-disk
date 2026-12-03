@@ -17,6 +17,14 @@ Both see one folder: **DEV `C:\talkdisk`**, which WSL sees as `/mnt/c/talkdisk` 
 
 ### 1.1 One-time install
 
+**PROD with no GitHub or PyPI: use the offline bundle.** On DEV (needs `uv` and internet there only):
+
+```bash
+python3 src/dev_client.py bundle --python 3.12 --platform win_amd64     # -> <share>/bundles/talkdisk-bundle-<version>-cp312-win_amd64.zip
+```
+
+`--python` must be PROD's Python minor version (`python --version` on PROD), because pyarrow and pyodbc wheels are built per version. The bundle (about 90 MB) holds the code, every wheel the prod extras need, and an `install.cmd`. On PROD: extract it from `\\tsclient\Z\talkdisk\bundles`, compare `Get-FileHash <zip> -Algorithm SHA256` with the hash DEV printed, run `install.cmd` (creates `.venv`, installs only from `wheels\`, no network), copy `.env.example` to `.env` and fill it in, then run `start_prod_agent.cmd`. The steps below are the manual alternative; skip them if you used the bundle. `agent.update` later ships code only: a change to `pyproject.toml` or `uv.lock` still needs `uv sync` to reach PyPI or a mirror, otherwise build and install a new bundle.
+
 1. Copy these files from the repo to a **local** folder on PROD, for example `C:\talkdisk-agent`, keeping the `src` folder:
 
    ```
