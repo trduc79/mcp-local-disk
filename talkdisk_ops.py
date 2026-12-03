@@ -16,6 +16,8 @@
     delta.head         first rows of a Delta table (needs the `deltalake` package)
     powershell.run     run a PowerShell script   (needs human approval on prod when
                        the agent runs with --approval manual, the default)
+    agent.update       deploy a signed code package from <root>/updates and restart the agent
+                       (signature = TALKDISK_UPDATE_KEY, see talkdisk_update.py; not schedulable)
 
 Both sides import this module: DEV validates arguments before submitting, PROD
 validates again and executes. Run on prod by the agent as:
@@ -56,6 +58,7 @@ import uuid
 
 import talkdisk_common as tc
 import talkdisk_sql
+import talkdisk_update
 
 EXIT_OK, EXIT_NOT_MET, EXIT_REJECTED, EXIT_CONFIG, EXIT_RUNTIME = 0, 1, 3, 4, 5
 MAX_LINES = 100
@@ -260,6 +263,18 @@ _ACCT = {"account": (str, False, None, _account), "container": (str, False, None
 _WAIT = {"timeout_sec": ((int, float), False, 300, _clamp(1, MAX_WAIT_SEC)),
          "poll_sec": ((int, float), False, 10, _clamp(1, 600))}
 
+def _package_name(v):
+    if not talkdisk_update.valid_package_name(v):
+        raise OpRejected("must be a plain file name like talkdisk-0.5.0-abc123def456.zip (built by `build_update`)")
+    return v
+
+
+def _sha256_hex(v):
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", v):
+        raise OpRejected("must be a 64-character hex SHA-256")
+    return v.lower()
+
+
 OPS = {
     "sql.select": {"args": {
         "host": (str, True, None, _safe_text(255)),
@@ -320,6 +335,12 @@ OPS = {
     "powershell.run": {"write": True, "approval": True, "args": {
         "script": (str, True, None, _script),
         "timeout_sec": ((int, float), False, 600, _clamp(1, 3 * 3600)),
+    }},
+    # Code deployment. The signature (not an approval) is the gate; one-off: never run from a schedule.
+    "agent.update": {"write": True, "one_off": True, "args": {
+        "package": (str, True, None, _package_name),
+        "sha256": (str, False, None, _sha256_hex),
+        "force": (bool, False, False, None),
     }},
 }
 
@@ -422,6 +443,11 @@ def wait_seconds(op, args):
         default = 600 if op == "powershell.run" else 300
         return float((args or {}).get("timeout_sec") or default)
     return 0.0
+
+
+def is_one_off(op):
+    """Operations that must never run from a cron schedule (code deployment)."""
+    return bool(OPS.get(op, {}).get("one_off"))
 
 
 def needs_approval(op):
@@ -845,6 +871,19 @@ def op_powershell_run(a):
     return payload
 
 
+def op_agent_update(a):
+    agent_dir = os.path.dirname(os.path.abspath(__file__))
+    try:
+        return talkdisk_update.deploy_from_share(tc.resolve_root(None), a["package"], agent_dir,
+                                                 a.get("sha256"), a.get("force"), say=progress)
+    except talkdisk_update.UpdateError as exc:
+        raise OpRejected(str(exc)) from None
+    except talkdisk_update.UpdateConfigError as exc:
+        raise OpConfigError(str(exc)) from None
+    except talkdisk_update.UpdateRuntimeError as exc:
+        raise OpRuntimeError(str(exc)) from None
+
+
 def op_sql_select(a):
     try:
         return talkdisk_sql.run_select(a["host"], a["query"], a["database"], a["params"], a["max_rows"])
@@ -862,6 +901,7 @@ HANDLERS = {
     "blob.head": op_blob_head, "blob.read": op_blob_read, "blob.parquet": op_blob_parquet,
     "delta.info": op_delta_info, "delta.head": op_delta_head,
     "powershell.run": op_powershell_run,
+    "agent.update": op_agent_update,
 }
 assert set(HANDLERS) == set(OPS)
 

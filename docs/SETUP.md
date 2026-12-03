@@ -104,6 +104,25 @@ python prod_agent.py reject 42 --reason "why"
 
 Approvals live in `%USERPROFILE%\.talkdisk\approvals`, on PROD's disk only.
 
+### 1.5 Updating PROD (signed packages)
+
+After a one-time manual setup, DEV can ship new code to PROD: DEV builds a **signed package**, PROD verifies it, copies the files over its own, runs `uv sync` if `pyproject.toml` or `uv.lock` changed, and restarts itself.
+
+One-time setup (by hand, because the running agent does not have this yet):
+1. Generate a key: `python -c "import secrets; print(secrets.token_hex(32))"`. Put the **same** `TALKDISK_UPDATE_KEY=...` in the `.env` of DEV and PROD. Never put it on the shared folder, in git or in chat.
+2. Copy the current code, including the new `start_prod_agent.cmd`, to PROD. The launcher now restarts the agent when it exits with code 75.
+3. Install `uv` on PROD (`uv sync` is only needed when dependencies change). Defaults to `uv sync --frozen --extra data`; override with `TALKDISK_UV_SYNC_ARGS`. Start the agent with `start_prod_agent.cmd`; it uses `.venv\Scripts\python.exe` when that exists.
+
+Each update after that, on DEV:
+
+```bash
+python3 dev_client.py update          # or the MCP tool prod_update
+```
+
+What PROD checks, and refuses on any failure: the HMAC signature of the manifest (constant-time), the SHA-256 of every file, that every file is on the fixed allowlist (`talkdisk_update.PACKAGE_FILES`, top level only), that the Python files compile, and that the package is not older than the installed one (`--force` overrides). On a failure nothing on PROD changes. If `uv sync` fails, the code is left untouched and `pyproject.toml`/`uv.lock` are put back. The job result is written before the restart; check `prod_status` for the new `agent_version`.
+
+Not in the package: `.env`, credentials, `start_prod_agent.cmd` (cmd.exe reads a running `.cmd` file as it goes, so replace the launcher by hand with the agent stopped), tests, DEV-only files. There is no rollback yet: a bad but valid package has to be fixed by shipping a new one, or by hand on PROD. Add `--approval-ops agent.update` to the agent's command line if you also want a person on PROD to approve every update.
+
 ### 1.4 Cleanup (hourly)
 
 ```bat

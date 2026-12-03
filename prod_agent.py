@@ -47,9 +47,10 @@ from datetime import datetime, timedelta, timezone
 import talkdisk_common as tc
 import talkdisk_cron
 import talkdisk_ops
+import talkdisk_update
 
 AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
-AGENT_VERSION = "0.4.0"
+AGENT_VERSION = "0.5.0"
 STATUS_BY_EXIT = {
     talkdisk_ops.EXIT_OK: "ok",
     talkdisk_ops.EXIT_NOT_MET: "not_met",
@@ -320,6 +321,7 @@ class Agent:
         self._runs = {}                 # id (job or schedule) -> RunControl, while it is claimed / running
         self._wait_meta = {}            # job id -> (created_at, queue time limit): read once per waiting job
         self._last_nonce = self._last_answered_nonce()
+        self.restart_requested = False  # set after a successful agent.update: main() exits so the launcher relaunches
 
     # -- policy
     def allowed(self, op):
@@ -710,6 +712,10 @@ class Agent:
                 self.current = None
         result.update(extra or {})
         self._finish(jid, job, result, picked)
+        if job.get("op") == "agent.update" and result.get("status") == "ok" and \
+                (result.get("data") or {}).get("restart"):
+            self.restart_requested = True  # the result is already on the share; main() exits after this pass
+            log(self.root, "RESTART requested by agent.update id=%s" % jid)
 
     def process_approvals(self):
         for req in list(self._approval_requests("job")):
@@ -815,6 +821,8 @@ class Agent:
     def _sched_check(self, sid, sched):
         if sched.get("id") != sid:
             return None, "id does not match folder name"
+        if talkdisk_ops.is_one_off(sched.get("op")):
+            return None, "operation %r cannot run from a schedule" % sched.get("op")
         err = self.precheck(sched)
         if err:
             return None, err["error"]["message"]
@@ -1162,6 +1170,9 @@ def main(argv=None):
             log_loop_error(root, exc)
         if a.once:
             break
+        if agent.restart_requested:
+            log(root, "EXIT %d: restarting to run the updated code" % talkdisk_update.RESTART_EXIT_CODE)
+            return talkdisk_update.RESTART_EXIT_CODE
         time.sleep(a.interval)
     return 0
 

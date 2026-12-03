@@ -40,6 +40,7 @@ Requires Python 3.9 or later. The core uses only the standard library. Optional 
 | `delta.info` | Delta table version, schema, partition columns, configuration and recent history | Read from `_delta_log` |
 | `delta.head` | First rows (at most 100) of a Delta table, optionally at a version | Read-only via `deltalake` |
 | `powershell.run` | Run a PowerShell script | **Needs human approval on PROD** (default `--approval manual`) |
+| `agent.update` | Deploy a code package from `<root>/updates`, run `uv sync` if dependencies changed, restart the agent | **HMAC signature** (`TALKDISK_UPDATE_KEY`) and per-file hashes; fixed file allowlist; never schedulable. See [Updating PROD](docs/SETUP.md#15-updating-prod-signed-packages) |
 
 Run `python talkdisk_ops.py --list-ops` to print the catalog with its arguments. Arguments are validated on DEV before anything is written, and again on PROD before anything runs. Any other job, including the old free-form `python`/`cmd` jobs or a hand-edited file, comes back `rejected`.
 
@@ -145,6 +146,7 @@ Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.
 | `prod_blob` | `list` / `show` / `exists` / `wait` / `break_lease` / `head` / `read` / `parquet`. Give a blob `url` (`https://<account>.blob.core.windows.net/<container>/<blob>`) or `account` + `container` + `name`; with neither account nor url, prod's default account is used. The account must always be in `TALKDISK_BLOB_ACCOUNTS` |
 | `prod_delta` | `info` / `head` |
 | `prod_powershell` | script; returns `awaiting_approval` until a person on prod approves |
+| `prod_update` | build and sign a code package, have prod verify, deploy, `uv sync` and restart (`dev_client.py update` does the same) |
 | `prod_result`, `prod_status` | fetch a result (a task that is still running returns its live `log_tail`; a failed one returns `finish_code` and the last log lines); is the agent alive |
 | `prod_ping` | `pong` from the prod agent (what it runs, queue lengths), or its own status for a task `id`; answered even while a long job runs |
 | `prod_queue` | promote a waiting task to the **priority** queue or demote it to **normal** (priority first; a waiting normal task runs after every 5 priority tasks). Any `prod_*` call also takes `queue` |

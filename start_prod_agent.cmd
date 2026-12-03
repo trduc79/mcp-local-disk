@@ -17,5 +17,20 @@ if not exist "%TALKDISK_ROOT%\" (
   echo [talkdisk] %TALKDISK_ROOT% is not reachable. If you use RDP, is drive Z redirected? Otherwise set TALKDISK_ROOT in .env.
   exit /b 1
 )
+REM Python: the uv environment (created by `uv sync`) when there is one, else python on PATH.
+set "PY=python"
+if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 echo [talkdisk] agent starting, shared folder %TALKDISK_ROOT%
-python prod_agent.py --root "%TALKDISK_ROOT%" %*
+:run
+"%PY%" prod_agent.py --root "%TALKDISK_ROOT%" %*
+set "RC=%ERRORLEVEL%"
+REM Exit code 75 = the agent deployed a signed update (agent.update) and asks to be started again.
+REM Keep this loop small and stable: cmd.exe reads a running .cmd file as it goes, so this launcher is
+REM NOT part of the update package. Change it by hand, with the agent stopped.
+if "%RC%"=="75" (
+  echo [talkdisk] update deployed, restarting the agent
+  if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
+  timeout /t 2 /nobreak >nul
+  goto run
+)
+exit /b %RC%

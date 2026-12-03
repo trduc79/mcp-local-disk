@@ -37,6 +37,7 @@ import talkdisk_common as tc
 import talkdisk_cron
 import talkdisk_metrics
 import talkdisk_ops
+import talkdisk_update
 
 
 def _validate_dev(op, args):
@@ -65,6 +66,17 @@ def submit(root, op, args=None, timeout=600, ttl=21600, note="", db=None, queue=
            "note": note, "submitted_by": user, "created_at": created, "queue": queue}
     tc.write_main(tc.jobs_dir(root), job_id, job)
     return job_id
+
+
+def update_prod(root, src=None, force=False, note="", db=None):
+    """Build and sign a code package from `src` (default: this folder) into <root>/updates and queue an
+    `agent.update` job for it. Prod verifies the signature, deploys, runs `uv sync` if dependencies changed
+    and restarts itself. Returns (job_id, package info)."""
+    pkg = talkdisk_update.build(src or os.path.dirname(os.path.abspath(__file__)),
+                                talkdisk_update.updates_dir(root))
+    job_id = submit(root, "agent.update", {"package": pkg["name"], "sha256": pkg["sha256"], "force": bool(force)},
+                    note=note or "update prod code to %s" % pkg["agent_version"], db=db)
+    return job_id, pkg
 
 
 def get_result(root, job_id, wait=0.0, poll=1.0, db=None):
@@ -247,6 +259,8 @@ def schedule_add(root, cron, op, args=None, days=7, tz="local", timeout=600, not
         raise ValueError("tz must be 'local' (prod machine time) or 'utc'")
     if not 0 < float(days) <= 366:
         raise ValueError("days must be between 0 and 366 (prod agent default limit is 30)")
+    if talkdisk_ops.is_one_off(op):
+        raise ValueError("%s is one-off only and cannot be scheduled" % op)
     args = _validate_dev(op, args or {})
     timeout = max(int(timeout), int(talkdisk_ops.wait_seconds(op, args)) + 60)
     tc.ensure_layout(root)
@@ -457,6 +471,10 @@ def main():
     ap.add_argument("--db", help="local SQLite job-ID DB (or env %s)" % tc.DB_ENV)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ops", help="list the operations prod accepts")
+    p = sub.add_parser("update", help="build + sign a code package and have prod deploy it and restart")
+    p.add_argument("--force", action="store_true", help="allow a package older than the installed one")
+    p.add_argument("--note", default="")
+    p.add_argument("--wait", type=float, default=300)
     for name in ("run", "submit"):
         p = sub.add_parser(name)
         _add_op_args(p)
@@ -526,6 +544,15 @@ def main():
             res = set_queue(root, a.id, "priority" if a.cmd == "promote" else "normal", a.timeout)
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
+        if a.cmd == "update":
+            job_id, pkg = update_prod(root, force=a.force, note=a.note, db=a.db)
+            sys.stderr.write("[talkdisk] package %s (agent %s) submitted as id=%d\n" % (
+                pkg["name"], pkg["agent_version"], job_id))
+            res = get_result(root, job_id, wait=a.wait, db=a.db)
+            if res is None:
+                sys.stderr.write("[talkdisk] no result yet; check: dev_client.py result %d\n" % job_id)
+                return 2
+            return _print_result(res)
         if a.cmd == "log":
             folder = tc.id_dir(tc.jobs_dir(root), a.id)
             shown = 0

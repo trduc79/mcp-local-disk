@@ -7,6 +7,7 @@ Registered for this folder in .mcp.json. Tools:
   prod_blob         list / show / exists / wait / break_lease / head / read / parquet
   prod_delta        info / head of a Delta table in blob storage
   prod_powershell   run a script (waits for human approval on prod in manual mode)
+  prod_update       build + sign a code package; prod verifies, deploys, uv-syncs and restarts itself
   prod_result       fetch a job result      prod_status   is the prod agent alive
   prod_ping         pong from the prod agent, or its status for a task id
   prod_queue        promote / demote a waiting task between the priority and normal queue
@@ -115,6 +116,15 @@ TOOLS = [
                     "state=awaiting_approval and the job id. Prefer the read-only tools when possible.",
      "inputSchema": _schema({"script": {"type": "string"},
                              "timeout_sec": {"type": "number", "description": "default 600"}}, ["script"])},
+    {"name": "prod_update",
+     "description": "Update the PROD agent's code: builds a package from this repo's prod files, signs it with "
+                    "TALKDISK_UPDATE_KEY and queues an agent.update job. Prod verifies the signature and file "
+                    "hashes, deploys to its current location, runs `uv sync` if pyproject.toml/uv.lock changed, and "
+                    "restarts itself (requires the restart loop in start_prod_agent.cmd). The job result is written "
+                    "before the restart; confirm afterwards with prod_ping / prod_status (new agent_version). "
+                    "Never part of a schedule. force=true allows a package older than the installed one.",
+     "inputSchema": {"type": "object", "properties": {
+         "force": {"type": "boolean"}, "note": _NOTE, "wait": _WAITP}}},
     {"name": "prod_result",
      "description": "Result of a job id (optionally wait up to `wait` seconds, max %d). A job that is not "
                     "finished returns its live log (log_tail); one that failed returns finish_code (non-zero) "
@@ -274,6 +284,11 @@ def call_tool(name, args):
         job_id = dc.submit(root, op, op_args, note=args.get("note") or "mcp:" + name,
                            queue=args.get("queue") or "normal")
         return _wait_for_job(root, job_id, min(float(args.get("wait", MAX_WAIT)), MAX_WAIT))
+    if name == "prod_update":
+        job_id, pkg = dc.update_prod(root, force=bool(args.get("force")), note=args.get("note") or "mcp:prod_update")
+        text, is_err = _wait_for_job(root, job_id, min(float(args.get("wait", MAX_WAIT)), MAX_WAIT))
+        return json.dumps({"package": {k: pkg[k] for k in ("name", "sha256", "agent_version", "created_at")},
+                           "job": json.loads(text)}, indent=2, ensure_ascii=False), is_err
     if name == "prod_result":
         return _wait_for_job(root, int(args["id"]), min(float(args.get("wait", 0)), MAX_WAIT),
                              int(args["log_lines"]) if args.get("log_lines") else None)

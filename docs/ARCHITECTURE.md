@@ -266,6 +266,7 @@ Catalog jobs can't run custom code, so today this channel is used from a **PROD 
 | Data modification through SQL | SELECT-only validator, read-only intent, rollback, `db_datareader` login | The validator is defence in depth; **the login's permissions are the boundary** |
 | Path traversal on the VM | Allowlisted roots; resolved real paths; no `..` in globs | — |
 | Command injection through `az.cmd` | Strict name validation; argument lists, never a shell; `\|` allowed in blob names only with forced quoting for cmd.exe | Not yet tested on real Windows (TODO) |
+| DEV or the share swaps the code on PROD | `agent.update` accepts only packages signed with `TALKDISK_UPDATE_KEY` (HMAC-SHA256), checks every file hash, a fixed file allowlist, compile, and refuses older packages (replay). Not schedulable. Optionally also approval-gated (`--approval-ops agent.update`) | A shared secret: whoever holds the key (DEV, PROD) can sign. Anyone with DEV access and the key can ship code to PROD. No rollback yet |
 | Self-approval or script swap | Prod-local decisions; local copy executed; hash binding | — |
 | Forged job files on the share | Re-validation on PROD; allowlists | Any process on DEV can still *request* catalog operations. **HMAC signing is a P0 TODO** |
 | Secrets leaking to DEV | Credentials only in PROD's `.env`; never in job files; connection string never echoed | — |
