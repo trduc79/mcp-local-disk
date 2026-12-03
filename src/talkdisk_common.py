@@ -361,6 +361,15 @@ def _connect(db_path, table):
     return con
 
 
+def is_inside(path, root):
+    """True if path is root or lies under it. Different drives/UNC shares (ValueError) -> False."""
+    path, root = os.path.abspath(path), os.path.abspath(root)
+    try:
+        return os.path.normcase(os.path.commonpath([path, root])) == os.path.normcase(root)
+    except ValueError:  # e.g. C:\\... vs \\\\tsclient\\Z\\...: cannot be inside
+        return False
+
+
 def next_id(root, channel_dir, db_path, table, kind=None, note=None,
             submitted_by=None, created_at=None, extra_dirs=(), extra=None):
     """Allocate a new, strictly increasing ID for one channel.
@@ -369,7 +378,7 @@ def next_id(root, channel_dir, db_path, table, kind=None, note=None,
     AUTOINCREMENT never reuses an ID. A new or lost DB is seeded from the
     highest ID still in the channel folder so the sequence never goes back.
     """
-    if os.path.commonpath([db_path, os.path.abspath(root)]) == os.path.abspath(root):
+    if is_inside(db_path, root):
         raise SystemExit("ID DB %s is inside the shared folder; put it on a local disk." % db_path)
     con = _connect(db_path, table)
     try:

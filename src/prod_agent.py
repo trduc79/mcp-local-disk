@@ -243,7 +243,7 @@ class Approvals:
 
     def __init__(self, path, root=None):
         self.dir = os.path.abspath(os.path.expanduser(path))
-        if root and os.path.commonpath([self.dir, os.path.abspath(root)]) == os.path.abspath(root):
+        if root and tc.is_inside(self.dir, root):
             raise SystemExit("approval dir must be on prod's local disk, not inside the shared folder")
         os.makedirs(os.path.join(self.dir, "archive"), exist_ok=True)
 
