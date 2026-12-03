@@ -257,7 +257,7 @@ Catalog jobs can't run custom code, so today this channel is used from a **PROD 
   - `prod_history`, `prod_stats`
   - `dev_requests`, `dev_reply`, `dev_kv`
   - `dev_databricks` (local Databricks CLI per profile; see `talkdisk_databricks.py` for guard rails)
-- **Calls block for at most 240 s,** so they stay under the clients' tool-call timeouts. After that, the tool returns the job ID; the AI then calls `prod_result`.
+- **Calls block for at most 300 s,** so they stay under the clients' tool-call timeouts. After that, the tool returns the job ID; the AI then calls `prod_result`.
 - **Early return:** a call returns immediately with `state: awaiting_approval` when a job needs approval. It returns `waiting_for_dev` when a job is waiting on a question.
 - **Background threads:** one answers kv requests, the other syncs metrics.
 
@@ -311,7 +311,7 @@ Catalog jobs can't run custom code, so today this channel is used from a **PROD 
 ## 16. History of this build
 
 1. **File bridge.** Free-form python/cmd/powershell jobs; inbox/outbox/done; an increasing ID counter; cleanup; a CLI.
-2. **MCP server and `.mcp.json`.** Calls capped at 240 s.
+2. **MCP server and `.mcp.json`.** Calls capped at 300 s.
 3. **ID counter moved to SQLite** on DEV's local disk. A WAL race found by the 100-submitter test was fixed.
 4. **PROD → DEV channel:** `ask` and the kv store.
 5. **`features.md` recommendations.** Now tracked in [TODO.md](TODO.md).

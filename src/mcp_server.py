@@ -40,11 +40,13 @@ import talkdisk_ops  # noqa: E402
 import talkdisk_sql  # noqa: E402
 
 PROTOCOL_VERSION = "2025-06-18"
-MAX_WAIT = 240  # keep each tool call well under the harness's MCP call timeout
+MAX_WAIT = 300  # default and max block time of a tool call (5 min)
 META = ("wait", "note", "action", "queue")
 
 _WAITP = {"type": "number", "description": "Max seconds this call blocks (default and max %d). "
-                                          "If not finished, returns the job id; use prod_result." % MAX_WAIT}
+                                          "Set it above 60: a task can queue or run for minutes, and a short "
+                                          "wait only returns the job id early. If not finished, returns the job "
+                                          "id; use prod_result." % MAX_WAIT}
 _NOTE = {"type": "string", "description": "Why this is being run (recorded in the prod audit log)"}
 _URLDESC = ("https://<account>.blob.core.windows.net/<container>/<blob> (percent-escapes decoded; no SAS "
             "token). Gives account, container and blob name/path/prefix in one go. The account must still be "
@@ -130,11 +132,14 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "force": {"type": "boolean"}, "note": _NOTE, "wait": _WAITP}}},
     {"name": "prod_result",
-     "description": "Result of a job id (optionally wait up to `wait` seconds, max %d). A job that is not "
+     "description": "Result of a job id. Blocks up to `wait` seconds (default and max %d; set it above 60, "
+                    "a job can run for minutes). A job that is not "
                     "finished returns its live log (log_tail); one that failed returns finish_code (non-zero) "
                     "and the last log lines, including errors the prod agent itself hit. log_lines sets "
                     "how many log lines to include (default 15)." % MAX_WAIT,
-     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}, "wait": {"type": "number"},
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"},
+                                                       "wait": {"type": "number", "description":
+                                                                "max seconds to block (default and max %d; use above 60)" % MAX_WAIT},
                                                        "log_lines": {"type": "integer"}},
                      "required": ["id"]}},
     {"name": "prod_ping",
@@ -308,7 +313,7 @@ def call_tool(name, args):
         return json.dumps({"retry_of": int(args["id"]), "new_id": new_id, "op": op, "args": new_args,
                            "job": json.loads(text)}, indent=2, ensure_ascii=False), is_err
     if name == "prod_result":
-        return _wait_for_job(root, int(args["id"]), min(float(args.get("wait", 0)), MAX_WAIT),
+        return _wait_for_job(root, int(args["id"]), min(float(args.get("wait", MAX_WAIT)), MAX_WAIT),
                              int(args["log_lines"]) if args.get("log_lines") else None)
     if name == "prod_ping":
         timeout = float(args.get("timeout_sec") or 10)
