@@ -29,6 +29,7 @@ def env(tmp_path, monkeypatch):
         d.mkdir()
     values = {
         "TALKDISK_ROOT": str(root),
+        "TALKDISK_DATA_DIR": str(tmp_path / "prodlocal" / "data"),   # snapshot etc. never in the project
         "TALKDISK_DB": str(tmp_path / "devlocal" / "jobs.db"),
         "TALKDISK_PROD_DB": str(tmp_path / "prodlocal" / "requests.db"),
         "TALKDISK_KV_DB": str(tmp_path / "devlocal" / "kv.db"),

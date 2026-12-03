@@ -52,6 +52,7 @@ def test_jobs_listing_detail_and_no_result_data(env, agent, serve):
     j = dc.submit(env.root, "file.list", {"path": str(env.files)}, note="<img src=x onerror=alert(1)>")
     assert dc.get_result(env.root, j, wait=20, poll=0.1)["status"] == "ok"
     base = serve("prod")
+    tw.write_snapshot(env.root)       # the running agent does this every 5 s; do not wait for it
     jobs = json.loads(get(base + "/api/jobs")[1])
     assert jobs[0]["id"] == j and jobs[0]["state"] == "finished" and jobs[0]["status"] == "ok"
     code, body = get(base + "/api/job?id=%d" % j)
@@ -158,3 +159,27 @@ def test_deploy_without_key_reports_error(env, serve, monkeypatch):
     assert json.loads(get(base + "/api/deploy")[1])["key_ok"] is False
     code, body = post(base + "/api/update", None, {"X-Talkdisk-Token": _token(base)})
     assert code == 500 and "TALKDISK_UPDATE_KEY" in body
+
+
+def test_prod_dashboard_reads_the_agents_local_snapshot(env, agent, serve):
+    (env.files / "a.csv").write_text("x")
+    agent()
+    j = dc.submit(env.root, "file.list", {"path": str(env.files)}, note="snap")
+    assert dc.get_result(env.root, j, wait=20, poll=0.1)["status"] == "ok"
+    base = serve("prod")
+    tw.write_snapshot(env.root)
+    # the share is no longer needed: remove the job folder, the dashboard still shows it from local disk
+    import shutil
+    shutil.rmtree(tc.id_dir(tc.jobs_dir(env.root), j))
+    o = json.loads(get(base + "/api/overview")[1])
+    assert "local snapshot" in o["data_source"] and o["agent"]["alive"]
+    jobs = json.loads(get(base + "/api/jobs")[1])
+    assert jobs[0]["id"] == j and jobs[0]["status"] == "ok"
+    code, body = get(base + "/api/job?id=%d" % j)
+    assert code == 200 and json.loads(body)["log"] and "a.csv" not in body
+
+
+def test_stale_snapshot_is_ignored(env):
+    tw.write_snapshot(env.root)
+    assert tw.read_snapshot() is not None
+    assert tw.read_snapshot(max_age=-1) is None

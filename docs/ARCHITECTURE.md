@@ -80,6 +80,7 @@ Local-only state, never on the share:
 | DEV | `.talkdisk/jobs.db` | job and schedule IDs, full audit and timing columns, `schedule_runs`, `prod_requests` |
 | DEV | `.talkdisk/kv.db` | the value store that prod reads and writes through requests |
 | PROD | `.talkdisk/requests.db` | IDs for prod → dev requests |
+| PROD | `.talkdisk/web/` | snapshot (jobs, queue, schedules, agents, log tail) written by the agent every 5 s, plus one detail file per finished job; the PROD dashboard reads only this (falls back to the share if it is older than 30 s) |
 | PROD | `~/.talkdisk/approvals/` | approval requests, decisions and the approved content |
 | PROD | `C:\talkdisk-agent\.env` | SQL credentials and allowlists |
 

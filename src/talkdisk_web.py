@@ -222,24 +222,30 @@ def list_prod_requests(root, limit=50):
     return out
 
 
-def overview(root, role):
-    base = tc.jobs_dir(root)
-    counts = tc.count_states(base)
-    jobs = list_jobs(root)
+def overview(root, role, snap=None):
+    """`snap` (PROD): the agent's local snapshot. Nothing is then read from the shared folder."""
+    if snap:
+        counts, jobs, scheds = snap["counts"], snap["jobs"], snap["schedules"]
+        last_error, agent, alive = snap["last_error"], snap["heartbeat"], snap["agents"]["alive"]
+        waiting = len([r for r in snap["prod_requests"][:30] if r["state"] == "queued"])
+    else:
+        counts, jobs, scheds = tc.count_states(tc.jobs_dir(root)), list_jobs(root), list_schedules(root)
+        last_error, agent = _read_json(os.path.join(root, "agent.last_error.json")), heartbeat(root)
+        alive = agents_info(root)["alive"]
+        waiting = len([r for r in list_prod_requests(root, 30) if r["state"] == "queued"])
     running = [j for j in jobs if j["state"] == "running"]
-    last_error = _read_json(os.path.join(root, "agent.last_error.json"))
     fin = [j for j in jobs if j["state"] == "finished"]
     by_status = {}
     for j in fin:
         by_status[j.get("status") or "unknown"] = by_status.get(j.get("status") or "unknown", 0) + 1
-    scheds = list_schedules(root)
     info = {"role": role, "root": root, "now": tc.utcnow_iso(), "host": socket.gethostname(),
-            "agent": heartbeat(root), "agents_alive": agents_info(root)["alive"], "counts": counts, "running": running,
+            "agent": agent, "agents_alive": alive, "counts": counts, "running": running,
             "recent_by_status": by_status, "schedules": len(scheds),
             "schedules_paused": len([s for s in scheds if s["paused"]]),
             "schedules_failing": len([s for s in scheds if s.get("last_error")]),
-            "last_agent_error": last_error,
-            "prod_requests_waiting": len([r for r in list_prod_requests(root, 30) if r["state"] == "queued"])}
+            "last_agent_error": last_error, "prod_requests_waiting": waiting,
+            "data_source": ("local snapshot written by the agent, %ss old" % snap["age_sec"]) if snap
+            else "live read of the shared folder (slow on PROD)"}
     try:
         import talkdisk_update
         info["installed"] = talkdisk_update.installed_info(tc.PROJECT_DIR)
@@ -262,6 +268,75 @@ def agents_info(root):
             "status", "stop_mode", "stopping", "running")
     ags = [{k: a.get(k) for k in keep} for a in tc.list_agents(root)]
     return {"agents": ags, "alive": len([a for a in ags if a["alive"]])}
+
+
+# ------------------------------------------------------------------ PROD local snapshot
+# On PROD the shared folder is DEV's disk seen through RDP: every read crosses the network, and the dashboard
+# showed whatever DEV's copy said. So the AGENT (which polls the share anyway) writes a snapshot to PROD's own
+# disk, and the PROD dashboard reads only that. Finished jobs also get a detail file, written once.
+
+SNAPSHOT_FILE = "snapshot.json"
+SNAPSHOT_MAX_AGE = 30                # older than this (agent stopped?) -> the dashboard reads the share instead
+DETAIL_KEEP_SEC = 3 * 86400
+
+
+def local_dir():
+    return os.path.join(tc.data_dir(), "web")
+
+
+def build_snapshot(root):
+    base = tc.jobs_dir(root)
+    return {"at": tc.utcnow_iso(), "counts": tc.count_states(base), "jobs": list_jobs(root),
+            "schedules": list_schedules(root), "agents": agents_info(root), "heartbeat": heartbeat(root),
+            "last_error": _read_json(os.path.join(root, "agent.last_error.json")),
+            "prod_requests": list_prod_requests(root, 50),
+            "agent_log": _tail_file(os.path.join(root, "agent.log"))}
+
+
+def _detail_path(jid):
+    return os.path.join(local_dir(), "jobs", "%08d.json" % int(jid))
+
+
+def write_snapshot(root):
+    """Agent side. One pass over the share, then everything is written locally."""
+    snap = build_snapshot(root)
+    for j in snap["jobs"]:
+        if j["state"] == "finished" and not os.path.exists(_detail_path(j["id"])):
+            d = job_detail(root, j["id"])
+            if d:
+                os.makedirs(os.path.dirname(_detail_path(j["id"])), exist_ok=True)
+                tc.write_json_atomic(_detail_path(j["id"]), d)
+    os.makedirs(local_dir(), exist_ok=True)
+    tc.write_json_atomic(os.path.join(local_dir(), SNAPSHOT_FILE), snap)   # last: readers see a full set
+    jdir = os.path.join(local_dir(), "jobs")
+    cutoff = time.time() - DETAIL_KEEP_SEC
+    for n in os.listdir(jdir) if os.path.isdir(jdir) else []:
+        try:
+            if os.path.getmtime(os.path.join(jdir, n)) < cutoff:
+                os.remove(os.path.join(jdir, n))
+        except OSError:
+            pass
+    return snap
+
+
+def read_snapshot(max_age=SNAPSHOT_MAX_AGE):
+    """Dashboard side: the agent's snapshot with `age_sec`, or None when absent or stale."""
+    snap = _read_json(os.path.join(local_dir(), SNAPSHOT_FILE))
+    age = _age(snap.get("at")) if snap else None
+    if age is None or age > max_age:
+        return None
+    snap["age_sec"] = age
+    return snap
+
+
+def snapshot_loop(root, interval=5.0):
+    """Thread body for the PROD agent."""
+    while True:
+        try:
+            write_snapshot(root)
+        except Exception:  # noqa: BLE001 - a share blip: keep the previous snapshot, try again
+            pass
+        time.sleep(interval)
 
 
 # ------------------------------------------------------------------ DEV only
@@ -416,21 +491,25 @@ class Handler(BaseHTTPRequestHandler):
             if not url.path.startswith("/api/"):
                 return self._json({"error": "not found"}, 404)
             name = url.path[5:]
+            snap = read_snapshot() if s.role == "prod" else None      # PROD: local data, not the share
             if name == "overview":
-                return self._json(overview(s.root, s.role))
+                return self._json(overview(s.root, s.role, snap))
             if name == "jobs":
-                return self._json(list_jobs(s.root, min(int(q.get("limit", MAX_JOBS)), 500)))
+                n = min(int(q.get("limit", MAX_JOBS)), 500)
+                return self._json(snap["jobs"][:n] if snap else list_jobs(s.root, n))
             if name == "job":
-                d = job_detail(s.root, int(q["id"]))
+                jid = int(q["id"])
+                d = _read_json(_detail_path(jid)) if snap else None    # finished jobs: stored locally
+                d = d or job_detail(s.root, jid)
                 return self._json(d if d else {"error": "unknown job"}, 200 if d else 404)
             if name == "schedules":
-                return self._json(list_schedules(s.root))
+                return self._json(snap["schedules"] if snap else list_schedules(s.root))
             if name == "prod_requests":
-                return self._json(list_prod_requests(s.root))
+                return self._json(snap["prod_requests"] if snap else list_prod_requests(s.root))
             if name == "agents":
-                return self._json(agents_info(s.root))
+                return self._json(snap["agents"] if snap else agents_info(s.root))
             if name == "agent_log":
-                return self._json({"lines": _tail_file(os.path.join(s.root, "agent.log"))})
+                return self._json({"lines": snap["agent_log"] if snap else _tail_file(os.path.join(s.root, "agent.log"))})
             if s.role == "dev":
                 if name == "stats":
                     return self._json(dev_stats(q.get("since")))
@@ -631,7 +710,7 @@ async overview(){const o=await api("overview"),a=o.agent,c=o.counts;let h="";
   +card("Disk free",o.disk.free_gb+" GB","of "+o.disk.total_gb+" GB (this machine)")+`</div>`;
  const st=Object.entries(o.recent_by_status);
  h+=`<h2>Recent results (last ${st.reduce((n,x)=>n+x[1],0)} finished jobs)</h2><p>${st.length?st.map(([k,v])=>pill(k)+" "+v).join(" &nbsp; "):'<span class="mut">none</span>'}</p>`;
- h+=`<h2>This machine</h2>`+dl({role:o.role,host:o.host,shared_folder:o.root,python:o.python,code_version:o.code_version,installed_package:o.installed})
+ h+=`<h2>This machine</h2>`+dl({role:o.role,host:o.host,data_source:o.data_source,shared_folder:o.root,python:o.python,code_version:o.code_version,installed_package:o.installed})
  return h},
 async agents(){const d=await api("agents"),A=d.agents;let h="";
  if(d.alive>1)h+=`<div class="banner">${d.alive} agents are alive on this shared folder. Only one should run: stop the extras${ROLE==="dev"?" below":" (on the prod machine: <code>python src/prod_agent.py agents</code>, then <code>stop-agent &lt;instance&gt;</code>)"}.</div>`;

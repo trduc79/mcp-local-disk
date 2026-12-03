@@ -52,6 +52,7 @@ import talkdisk_cron
 import talkdisk_ops
 import talkdisk_sql
 import talkdisk_update
+import talkdisk_web   # PROD dashboard's local snapshot (snapshot_loop)
 
 AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
 AGENT_VERSION = "0.5.0"
@@ -1355,6 +1356,7 @@ def main(argv=None):
     agent.recover()
     if not a.once:
         threading.Thread(target=_background_loop, args=(agent,), daemon=True, name="talkdisk-ping").start()
+        threading.Thread(target=talkdisk_web.snapshot_loop, args=(root,), daemon=True, name="talkdisk-snapshot").start()
     while True:
         try:
             if a.once:
