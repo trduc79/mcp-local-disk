@@ -3,7 +3,7 @@
     "talkdisk": {
       "type": "stdio",
       "command": "python3",
-      "args": ["/home/t/clone/mcp-talking-disk/src/mcp_server.py"],
+      "args": ["src/mcp_server.py"],
       "env": {
         "TALKDISK_ROOT": "/mnt/c/talkdisk"
       }
