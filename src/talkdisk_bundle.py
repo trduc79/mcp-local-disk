@@ -36,6 +36,10 @@ EXTRAS = ("data", "sql")
 # pip --platform value -> uv --python-platform value (only what we can resolve and test for)
 PLATFORMS = {"win_amd64": "windows", "manylinux2014_x86_64": "x86_64-manylinux2014",
              "manylinux_2_28_x86_64": "x86_64-manylinux_2_28"}
+# pip does not expand a manylinux tag to the older ones it accepts: list them (wheels are often tagged 2_17)
+PIP_PLATFORMS = {"win_amd64": ("win_amd64",),
+                 "manylinux2014_x86_64": ("manylinux_2_17_x86_64", "manylinux2014_x86_64"),
+                 "manylinux_2_28_x86_64": ("manylinux_2_28_x86_64", "manylinux_2_17_x86_64", "manylinux2014_x86_64")}
 EXTRA_CODE = ("cleanup.py",)
 EXTRA_TOP = ("start_prod_agent.cmd", ".env.example")
 _PY = re.compile(r"^3\.\d{1,2}$")
@@ -119,9 +123,10 @@ def build_bundle(project_dir, out_dir, python_version="3.12", platform="win_amd6
         for extra in EXTRAS:
             cmd += ["--extra", extra]
         run(cmd)
-        run(_pip_cmd(run) + ["download", "--only-binary=:all:", "--no-deps", "--platform", platform,
-                             "--python-version", python_version, "--implementation", "cp", "--abi", abi,
-                             "-r", reqs, "-d", wheels])
+        run(_pip_cmd(run) + ["download", "--only-binary=:all:", "--no-deps"]
+            + [x for p in PIP_PLATFORMS[platform] for x in ("--platform", p)]
+            + ["--python-version", python_version, "--implementation", "cp", "--abi", abi, "--abi", "abi3",
+               "-r", reqs, "-d", wheels])
         names = sorted(os.listdir(wheels))
         if not names or not all(n.endswith(".whl") for n in names):
             raise BundleError("expected only .whl files from the download, got: %s" % (", ".join(names) or "nothing"))

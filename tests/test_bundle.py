@@ -77,3 +77,11 @@ def test_bad_arguments_and_empty_download_are_refused(tmp_path):
         raise tb.BundleError("no pip")
     with pytest.raises(tb.BundleError, match="expected only .whl"):
         build(tmp_path, tools=empty)
+
+
+def test_linux_platform_lists_the_older_manylinux_tags_for_pip(tmp_path):
+    _, tools = build(tmp_path, python_version="3.13", platform="manylinux_2_28_x86_64")
+    dl = [c for c in tools.calls if "download" in c][0]
+    plats = [dl[i + 1] for i, x in enumerate(dl) if x == "--platform"]
+    assert plats == ["manylinux_2_28_x86_64", "manylinux_2_17_x86_64", "manylinux2014_x86_64"]
+    assert "x86_64-manylinux_2_28" in tools.calls[0]
