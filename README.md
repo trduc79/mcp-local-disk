@@ -171,7 +171,7 @@ Only one agent should run per shared folder. Every agent process now registers i
 | PROD terminal | `python src/prod_agent.py stop-agent <instance> [--now]` |
 | PROD terminal | `python src/prod_agent.py kill <pid>` ends a process on this machine (hung agent, or old code that ignores stop requests); a job it was running is reported as error by the next agent start, not re-run |
 | DEV terminal | `python src/dev_client.py agents` / `stop-agent <instance> [--now]` |
-| Dashboards | **Agents** tab on both (DEV has Stop / Stop now buttons; the PROD dashboard has Approve / Reject buttons on its Approvals tab); Overview shows a banner when more than one agent is alive; `prod_status` lists them and warns about duplicates |
+| Dashboards | **Agents** tab on both (DEV has Stop / Force stop buttons; the PROD dashboard has Approve / Reject buttons on its Approvals tab); Overview shows a banner when more than one agent is alive; `prod_status` lists them and warns about duplicates |
 
 Stop is graceful by default: the agent finishes the job it is running, takes no new job, stops answering pings
 (so the remaining agent does) and exits. `--now` kills the running job (status `cancelled`). An agent still alive

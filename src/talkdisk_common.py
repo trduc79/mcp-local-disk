@@ -171,7 +171,8 @@ def list_agents(root, forget_old=True):
                     pass
             continue
         info.update(age_sec=round(age, 1), alive=age < agent_fresh_sec(),
-                    stopping=os.path.exists(agent_stop_file(root, info.get("instance") or n[:-5])))
+                    stopping=os.path.exists(agent_stop_file(root, info.get("instance") or n[:-5])),
+                    forced=info.get("status") == "force_stopped" and age >= agent_fresh_sec())
         out.append(info)
     return sorted(out, key=lambda a: a["heartbeat"], reverse=True)
 
@@ -184,6 +185,21 @@ def request_agent_stop(root, instance, mode="graceful", by=""):
     if not os.path.exists(agent_file(root, instance)):
         raise ValueError("unknown agent instance %r (see the agents list)" % instance)
     write_json_atomic(agent_stop_file(root, instance), {"mode": mode, "by": by, "at": utcnow_iso()})
+    if mode == "now":
+        # A stale agent (dead or hung, heartbeat old) will never read the stop file: record the outcome here so
+        # the dashboard shows "force stopped". A live agent rewrites its own entry on the next heartbeat.
+        try:
+            info = read_json(agent_file(root, instance))
+            age = (datetime.now(timezone.utc) - parse_iso(info["heartbeat"])).total_seconds()
+            if age >= agent_fresh_sec():
+                info.update(status="force_stopped", stop_mode="now", forced_by=by, forced_at=utcnow_iso())
+                write_json_atomic(agent_file(root, instance), info)
+                try:
+                    os.remove(agent_stop_file(root, instance))
+                except OSError:
+                    pass
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
 
 def ensure_layout(root):
