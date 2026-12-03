@@ -465,6 +465,12 @@ def prod_config(root):
 
 class Dashboard(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128   # default backlog is 5: a burst of polls (tabs, drawer, retries) could be refused
+
+    def handle_error(self, request, client_address):   # a browser that closed the tab mid-reply is not an error
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
     def __init__(self, addr, role, root, approval_dir):
         super().__init__(addr, Handler)
@@ -714,7 +720,8 @@ const TABS=[["overview","Overview"],["agents","Agents"],["jobs","Jobs"],["schedu
 let tab=location.hash.slice(1)||"overview";if(!TABS.some(t=>t[0]===tab))tab="overview";
 const $=s=>document.querySelector(s);
 const esc=v=>String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const api=async p=>{const r=await fetch("/api/"+p);const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j};
+const api=async p=>{let r;for(let i=0;;i++){try{r=await fetch("/api/"+p);break}catch(e){if(i>=3)throw e;await new Promise(z=>setTimeout(z,300*(i+1)))}}   /* "Failed to fetch" = connection blip: retry before giving up */
+const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j};
 const dur=s=>s==null?"":s<1?(s*1000).toFixed(0)+" ms":s<90?s.toFixed(1)+" s":s<5400?(s/60).toFixed(1)+" min":(s/3600).toFixed(1)+" h";
 const ago=iso=>{if(!iso)return"";const s=(Date.now()-Date.parse(iso))/1000;return isNaN(s)?esc(iso):(s<0?"in "+dur(-s):dur(s)+" ago")};
 const kb=b=>b==null?"":b<1024?b+" B":b<1048576?(b/1024).toFixed(1)+" KB":(b/1048576).toFixed(1)+" MB";
@@ -797,7 +804,7 @@ async function pushProd(){const f=$("#dforce").checked;
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
   m.innerHTML="queued as job "+j.job_id+" ("+esc(j.package)+")";job(j.job_id)}
  catch(e){m.innerHTML=`<span class="bad">${esc(e.message)}</span>`}b.disabled=false}
-async function render(){if(tab==="deploy"&&$("#dgo")&&$("#dgo").disabled)return;try{$("#main").innerHTML=await V[tab]();$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){$("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
+async function render(){if(tab==="deploy"&&$("#dgo")&&$("#dgo").disabled)return;try{$("#main").innerHTML=await V[tab]();$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){if(e instanceof TypeError&&$("#main").children.length){$("#stamp").textContent="connection lost, retrying... (showing data from "+$("#stamp").textContent.replace("updated ","")+")"}else $("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
 function nav(){$("#nav").innerHTML=TABS.map(t=>`<button class="${t[0]===tab?"on":""}" onclick="go('${t[0]}')">${t[1]}</button>`).join("")}
 function go(t){tab=t;location.hash=t;nav();render()}
 document.addEventListener('mousedown',e=>{const d=$('#drawer');if(d.classList.contains('open')&&!d.contains(e.target))d.className=''});document.addEventListener('keydown',e=>{if(e.key==='Escape')$('#drawer').className=''});
