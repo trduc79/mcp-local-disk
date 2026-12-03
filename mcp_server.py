@@ -10,6 +10,7 @@ Registered for this folder in .mcp.json. Tools:
   prod_result       fetch a job result      prod_status   is the prod agent alive
   prod_schedule_add / _list / _remove / _runs   cron schedules run by the prod agent
   dev_requests / dev_reply / dev_kv            requests PROD sends back to DEV
+  dev_databricks    Databricks CLI on DEV (profiles -> prod workspaces): login / profiles / run
 
 While running, a background thread answers prod's kv_* requests automatically.
 """
@@ -25,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dev_client as dc  # noqa: E402
 import dev_responder as dr  # noqa: E402
 import talkdisk_common as tc  # noqa: E402
+import talkdisk_databricks as tdb  # noqa: E402
 import talkdisk_metrics  # noqa: E402
 import talkdisk_ops  # noqa: E402
 
@@ -139,6 +141,24 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": "integer"}, "answer": {"type": "string"}, "decline": {"type": "boolean"}},
          "required": ["id", "answer"]}},
+    {"name": "dev_databricks",
+     "description": "Databricks CLI on the DEV machine, which is logged in to PROD workspaces through named "
+                    "profiles. action=run: executes `databricks <args> --profile <profile>`; args is the word "
+                    "list, e.g. [\"jobs\",\"list\"] or [\"jobs\",\"get-run\",\"123\"]; read-only verbs "
+                    "(list*, get*, exists, ls, cat, `api get`) unless DEV allows writes; auth/secrets/tokens "
+                    "groups are blocked; output is JSON by default. action=login: `databricks auth login --host "
+                    "<host> --profile <profile>` (OAuth in a browser on DEV, a person must finish it; use when "
+                    "run reports the profile is unauthenticated). action=profiles: list configured profiles. "
+                    "Runs locally, not through the prod agent." + _DATA_NOTE,
+     "inputSchema": {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["run", "login", "profiles"]},
+         "profile": {"type": "string", "description": "Profile name in ~/.databrickscfg (required for run and login)"},
+         "args": {"type": "array", "items": {"type": "string"},
+                  "description": "run: CLI words after `databricks`, without --profile"},
+         "host": {"type": "string", "description": "login: https://adb-<id>.<n>.azuredatabricks.net"},
+         "timeout_sec": {"type": "number", "description": "default 120 (login 300), max 600"},
+         "output_json": {"type": "boolean", "description": "run: append --output json (default true)"}},
+         "required": ["action"]}},
     {"name": "dev_kv",
      "description": "Read/update the DEV-side key-value store prod uses via kv_get/kv_set. op: get|set|delete|list.",
      "inputSchema": {"type": "object", "properties": {
@@ -216,6 +236,18 @@ def call_tool(name, args):
         return _dump(dr.list_asks(root, int(jid) if jid is not None else None)), False
     if name == "dev_reply":
         return _dump(dr.reply(root, int(args["id"]), args["answer"], bool(args.get("decline")), by="dev-ai")), False
+    if name == "dev_databricks":
+        action = args.get("action")
+        if action == "run":
+            res = tdb.run(args.get("profile"), args.get("args"), args.get("timeout_sec"),
+                          args.get("output_json", True))
+        elif action == "login":
+            res = tdb.login(args.get("profile"), args.get("host"), args.get("timeout_sec"))
+        elif action == "profiles":
+            res = tdb.profiles(args.get("timeout_sec"))
+        else:
+            raise ValueError("unknown action for dev_databricks: %r" % action)
+        return _dump(res), bool(res.get("exit_code") != 0)
     if name == "dev_kv":
         op = args["op"]
         if op == "get":

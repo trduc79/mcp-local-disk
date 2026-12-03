@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Stand-in for the Databricks CLI. Every invocation is appended to $FAKE_DBX_LOG (JSON argv)."""
+import json
+import os
+import sys
+
+argv = sys.argv[1:]
+with open(os.environ["FAKE_DBX_LOG"], "a") as fh:
+    fh.write(json.dumps({"argv": argv, "has_token_env": "DATABRICKS_TOKEN" in os.environ}) + "\n")
+if os.environ.get("FAKE_DBX_EXPIRED") and argv[:2] != ["auth", "login"]:
+    sys.stderr.write("Error: cannot configure default credentials; refresh token is invalid, run `databricks auth login`\n")
+    sys.exit(1)
+if argv[:2] == ["auth", "profiles"]:
+    print(json.dumps({"profiles": [{"name": "prod-eu", "valid": True}]}))
+elif argv[:2] == ["auth", "login"]:
+    print("Profile %s was successfully saved" % argv[argv.index("--profile") + 1])
+else:
+    print(json.dumps({"echo": argv}))

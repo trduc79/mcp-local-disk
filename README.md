@@ -147,6 +147,7 @@ Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.
 | `prod_schedule_add` / `_list` / `_remove` / `_runs` | cron schedules |
 | `prod_history`, `prod_stats` | audit trail and performance summary |
 | `dev_requests`, `dev_reply`, `dev_kv` | answer PROD's questions; the shared value store |
+| `dev_databricks` | Databricks CLI on DEV (`login` / `profiles` / `run`); pass `profile` on every call. Read-only verbs by default; set `TALKDISK_DATABRICKS_ALLOW_WRITE=1` to lift, `TALKDISK_DATABRICKS_PROFILES=a,b` to restrict profiles. Runs locally, not through the prod agent; calls are logged to `~/.talkdisk/databricks_audit.log` |
 
 Each call blocks for at most 240 seconds. After that it returns the job ID, and the AI collects the result with `prod_result`.
 

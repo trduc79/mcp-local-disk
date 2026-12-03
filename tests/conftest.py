@@ -13,7 +13,7 @@ sys.path.insert(0, REPO)
 
 import talkdisk_sql  # noqa: E402
 
-for exe in ("az", "pwsh"):
+for exe in ("az", "pwsh", "databricks"):
     p = os.path.join(FAKEBIN, exe)
     os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
@@ -34,6 +34,8 @@ def env(tmp_path, monkeypatch):
         "TALKDISK_FILE_ROOTS": str(files),
         "TALKDISK_BLOB_ACCOUNTS": "acct1",
         "FAKE_AZ_ROOT": str(blobs),
+        "FAKE_DBX_LOG": str(tmp_path / "dbx.log"),
+        "TALKDISK_DATABRICKS_AUDIT": str(tmp_path / "dbx_audit.log"),
         "PATH": FAKEBIN + os.pathsep + os.environ["PATH"],
         "TALKDISK_ENV_FILE": str(tmp_path / "no.env"),
     }

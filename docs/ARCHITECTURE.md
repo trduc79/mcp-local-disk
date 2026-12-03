@@ -245,6 +245,7 @@ Catalog jobs can't run custom code, so today this channel is used from a **PROD 
   - `prod_schedule_add`, `prod_schedule_list`, `prod_schedule_remove`, `prod_schedule_runs`
   - `prod_history`, `prod_stats`
   - `dev_requests`, `dev_reply`, `dev_kv`
+  - `dev_databricks` (local Databricks CLI per profile; see `talkdisk_databricks.py` for guard rails)
 - **Calls block for at most 240 s,** so they stay under the clients' tool-call timeouts. After that, the tool returns the job ID; the AI then calls `prod_result`.
 - **Early return:** a call returns immediately with `state: awaiting_approval` when a job needs approval. It returns `waiting_for_dev` when a job is waiting on a question.
 - **Background threads:** one answers kv requests, the other syncs metrics.
