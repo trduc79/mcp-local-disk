@@ -230,3 +230,59 @@ def test_schedule_stop_and_retry_endpoints_on_both_dashboards(env, serve):
         assert post(base + "/api/schedule_retry", {"id": sid}, h)[0] == 409     # nothing failed
         assert post(base + "/api/schedule_stop", {"id": sid})[0] == 403         # token required
         assert post(base + "/api/schedule_stop", {"id": 9999}, h)[0] == 400
+
+
+def test_job_stop_on_both_dashboards_and_rerun_on_dev_only(env, agent, serve):
+    import os
+    waiting = dc.submit(env.root, "file.list", {"path": str(env.files)})        # no agent yet: stays queued
+    dev, prod = serve("dev"), serve("prod")
+    hd, hp = {"X-Talkdisk-Token": _token(dev)}, {"X-Talkdisk-Token": _token(prod)}
+    assert post(dev + "/api/job_rerun", {"id": waiting}, hd)[0] == 409           # not finished yet
+    assert post(prod + "/api/job_rerun", {"id": waiting}, hp)[0] == 501          # jobs are only created on DEV
+    assert post(prod + "/api/job_stop", {"id": waiting}, hp)[0] == 200
+    stop = tc.read_json(tc.id_file(tc.jobs_dir(env.root), waiting, tc.STOP_FILE))
+    assert "prod dashboard" in stop["reason"]
+    agent()                                                                      # the queue honours stop.json
+    assert dc.get_result(env.root, waiting, wait=20, poll=0.1)["status"] == "cancelled"
+    assert post(dev + "/api/job_stop", {"id": waiting}, hd)[0] == 409            # finished now
+    assert post(dev + "/api/job_stop", {"id": 9999}, hd)[0] == 400
+    code, body = post(dev + "/api/job_rerun", {"id": waiting}, hd)
+    new = json.loads(body)
+    assert code == 200 and new["id"] > waiting and new["rerun_of"] == waiting
+    assert dc.get_result(env.root, new["id"], wait=20, poll=0.1)["status"] == "ok"
+
+
+def test_force_stop_closes_an_orphaned_running_schedule_run(env, serve):
+    import os
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    run = os.path.join(tc.id_dir(tc.schedules_dir(env.root), sid), "runs", "20261203T2203")
+    os.makedirs(run)
+    tc.log_line(run, "RUN op=file.exists")                      # started, then the agent died: no result, no marker
+    base = serve("dev")
+    h = {"X-Talkdisk-Token": _token(base)}
+    code, body = post(base + "/api/schedule_stop", {"id": sid}, h)               # plain Stop: no agent has it
+    assert code == 409 and "Force stop" in json.loads(body)["error"]
+    assert post(base + "/api/schedule_stop", {"id": sid, "run": "..", "force": True}, h)[0] == 400
+    code, body = post(base + "/api/schedule_stop", {"id": sid, "run": "20261203T2203", "force": True}, h)
+    assert code == 200 and json.loads(body)["closed_orphan"] is True
+    d = json.loads(get(base + "/api/schedule?id=%d&run=20261203T2203" % sid)[1])
+    assert d["status"] == "cancelled" and d["finish_code"] == 130 and any("FORCE STOPPED" in x for x in d["log"])
+    assert post(base + "/api/schedule_stop", {"id": sid, "run": "20261203T2203", "force": True}, h)[0] == 409
+
+
+def test_deleted_schedule_is_flagged_and_listed_last(env, serve):
+    import os
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    tc.write_json_atomic(tc.id_file(tc.schedules_dir(env.root), sid, tc.STATE_FILE), {"id": sid, "status": "active", "op": "file.exists",
+                                                                              "cron": "* * * * *", "tz": "local"})   # as the agent writes it
+    base = serve("dev")
+    h = {"X-Talkdisk-Token": _token(base)}
+    assert [x["id"] for x in json.loads(get(base + "/api/schedules")[1])] == [sid]
+    assert post(base + "/api/schedule_delete", {"id": sid}, h)[0] == 200
+    assert os.path.exists(tc.id_file(tc.schedules_dir(env.root), sid, tc.STATE_FILE))   # history is left behind
+    gone = json.loads(get(base + "/api/schedules")[1])      # still listed (history), flagged, so the UI can hide it
+    assert [(x["id"], x["deleted"], x["status"], x["op"]) for x in gone] == [(sid, True, "removed", "file.exists")]
+    keep = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    ids = [(x["id"], x["deleted"]) for x in json.loads(get(base + "/api/schedules")[1])]
+    assert ids == [(keep, False), (sid, True)]               # deleted ones come last
+    assert json.loads(get(base + "/api/overview")[1])["schedules"] == 1   # and do not count
