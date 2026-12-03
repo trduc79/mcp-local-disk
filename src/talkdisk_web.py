@@ -1,0 +1,535 @@
+"""Read-only web dashboard for the bridge, for DEV and for PROD. Standard library only (no pip packages,
+no CDN: it works on an offline PROD).
+
+    python src/talkdisk_web.py dev            # http://127.0.0.1:8765  (jobs, stats, history, requests from prod, kv)
+    python src/talkdisk_web.py prod           # http://127.0.0.1:8766  (agent, queue, approvals, schedules, log, config)
+    python src/talkdisk_web.py prod --port 9000 --root \\\\tsclient\\Z\\talkdisk
+
+Design rules:
+  * READ-ONLY. There is no button that changes anything: approvals, stop, promote and schedule changes stay in
+    the CLI / MCP tools, so the web port can never become a way around the approval gate.
+  * Binds to 127.0.0.1 only and rejects other Host headers (DNS rebinding). --bind-all exists but is not advised.
+  * Result DATA is never served: only status, timings and sizes. Job text coming from the share (arguments,
+    logs) is rendered as text, never as HTML.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import talkdisk_common as tc
+
+DEFAULT_PORTS = {"dev": 8765, "prod": 8766}
+MAX_JOBS = 100
+MAX_RESULT_READ = 2_000_000          # do not parse a bigger result.json just to show its status
+TEXT_CAP = 4000                      # arguments / scripts are cut to this many characters in lists and details
+LOG_TAIL_BYTES = 64_000
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+
+# ------------------------------------------------------------------ small helpers
+
+def _read_json(path):
+    try:
+        return tc.read_json(path)
+    except (OSError, ValueError):
+        return None
+
+
+def _age(iso):
+    try:
+        return round((datetime.now(timezone.utc) - tc.parse_iso(iso)).total_seconds(), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _cap(value, n=TEXT_CAP):
+    if isinstance(value, str) and len(value) > n:
+        return value[:n] + "...(cut, %d chars)" % len(value)
+    return value
+
+
+def _cap_args(args):
+    return {k: _cap(v) for k, v in (args or {}).items()} if isinstance(args, dict) else args
+
+
+def _tail_file(path, max_bytes=LOG_TAIL_BYTES, lines=200):
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            data = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return data.splitlines()[-lines:]
+
+
+def _rows_of(result):
+    try:
+        import talkdisk_metrics
+        return talkdisk_metrics._result_rows(result.get("data"))
+    except Exception:  # noqa: BLE001 - cosmetic only
+        return (None, None)
+
+
+# ------------------------------------------------------------------ reading the shared folder
+
+def heartbeat(root):
+    try:
+        with open(os.path.join(root, "agent.heartbeat"), "r", encoding="utf-8") as fh:
+            ts, _, rest = fh.read().strip().partition(" ")
+    except OSError:
+        return {"alive": False, "heartbeat": None}
+    words = rest.split()
+    layout = 1
+    for w in words[1:]:
+        if w.startswith("layout="):
+            layout = int(w[7:]) if w[7:].isdigit() else 1
+    age = _age(ts)
+    return {"alive": age is not None and age < 30, "heartbeat": ts, "age_sec": age,
+            "host": words[0] if words else "", "layout": layout,
+            "layout_ok": layout == tc.LAYOUT_VERSION}
+
+
+_finished_cache = {}                 # (folder) -> summary of a finished job (a finished job never changes)
+_cache_lock = threading.Lock()
+
+
+def _job_summary(base, jid):
+    folder = tc.id_dir(base, jid)
+    state = tc.chan_state(base, jid)
+    with _cache_lock:
+        if state == "finished" and folder in _finished_cache:
+            return _finished_cache[folder]
+    main = _read_json(os.path.join(folder, tc.MAIN_FILE)) or {}
+    st = tc.read_state(base, jid) or {}
+    item = {"id": jid, "state": state, "op": main.get("op"), "note": main.get("note"),
+            "by": main.get("submitted_by"), "created_at": main.get("created_at"),
+            "queue": (_read_json(os.path.join(folder, tc.QUEUE_FILE)) or {}).get("queue") or main.get("queue"),
+            "picked_up_at": st.get("picked_up_at"),
+            "stopping": os.path.exists(os.path.join(folder, tc.STOP_FILE))}
+    if state == "finished":
+        item["finish_code"] = tc.read_finished(folder)
+        rpath = os.path.join(folder, tc.RESULT_FILE)
+        try:
+            small = os.path.getsize(rpath) <= MAX_RESULT_READ
+        except OSError:
+            small = False
+        res = _read_json(rpath) if small else None
+        if res:
+            rows, trunc = _rows_of(res)
+            item.update(status=res.get("status"), duration_sec=res.get("duration_sec"),
+                        started_at=res.get("started_at"), finished_at=res.get("finished_at"),
+                        rows=rows, truncated=trunc, result_bytes=os.path.getsize(rpath),
+                        host=res.get("host"), approved_by=(res.get("approval") or {}).get("by"))
+        else:
+            item["status"] = "failed" if item["finish_code"] else "ok"
+        with _cache_lock:
+            _finished_cache[folder] = item
+            if len(_finished_cache) > 2000:
+                _finished_cache.clear()
+    return item
+
+
+def list_jobs(root, limit=MAX_JOBS):
+    base = tc.jobs_dir(root)
+    return [_job_summary(base, i) for i in reversed(tc.list_ids(base)[-int(limit):])]
+
+
+def job_detail(root, jid):
+    base = tc.jobs_dir(root)
+    folder = tc.id_dir(base, jid)
+    if not os.path.isdir(folder):
+        return None
+    main = _read_json(os.path.join(folder, tc.MAIN_FILE)) or {}
+    out = _job_summary(base, jid)
+    out = dict(out, args=_cap_args(main.get("args")), timeout=main.get("timeout"), ttl=main.get("ttl_sec"),
+               log=tc.tail_log(folder, 200), error=_read_json(os.path.join(folder, tc.ERROR_FILE)),
+               stop=_read_json(os.path.join(folder, tc.STOP_FILE)))
+    res = _read_json(os.path.join(folder, tc.RESULT_FILE)) if out["state"] == "finished" else None
+    if res:  # everything except the data itself
+        out["result_meta"] = {k: v for k, v in res.items() if k not in ("data", "stdout", "stderr")
+                              and not isinstance(v, (dict, list))}
+    return out
+
+
+def list_schedules(root):
+    sdir = tc.schedules_dir(root)
+    out = []
+    for sid in tc.list_ids(sdir):
+        folder = tc.id_dir(sdir, sid)
+        main = _read_json(os.path.join(folder, tc.MAIN_FILE))
+        when = _read_json(os.path.join(folder, tc.SCHEDULE_FILE)) or {}
+        state = _read_json(os.path.join(folder, tc.STATE_FILE)) or {}
+        if main is None and not state:
+            continue
+        main = main or {}
+        ctl = _read_json(os.path.join(folder, tc.CONTROL_FILE)) or {}
+        paused = bool(ctl.get("disabled"))
+        if paused and ctl.get("until"):
+            try:
+                paused = tc.parse_iso(ctl["until"]) > datetime.now(timezone.utc)
+            except ValueError:
+                pass
+        runs = []
+        rdir = os.path.join(folder, "runs")
+        names = sorted(n for n in os.listdir(rdir) if os.path.isdir(os.path.join(rdir, n)))[-5:] \
+            if os.path.isdir(rdir) else []
+        for n in reversed(names):
+            res = _read_json(os.path.join(rdir, n, tc.RESULT_FILE))
+            code = tc.read_finished(os.path.join(rdir, n))
+            runs.append({"run": n, "status": (res or {}).get("status", "running" if code is None else "failed"),
+                         "duration_sec": (res or {}).get("duration_sec"), "finish_code": code})
+        out.append({"id": sid, "op": main.get("op"), "args": _cap_args(main.get("args")), "note": main.get("note"),
+                    "cron": when.get("cron"), "tz": when.get("tz"), "until": when.get("until"),
+                    "status": state.get("status", "pending"), "next_run": None if paused else state.get("next_run"),
+                    "last_run_at": state.get("last_run_at"), "last_status": state.get("last_status"),
+                    "run_count": state.get("run_count"), "last_error": state.get("last_error"),
+                    "paused": paused, "paused_until": ctl.get("until") if paused else None,
+                    "paused_reason": ctl.get("reason") if paused else None, "runs": runs})
+    return out
+
+
+def list_prod_requests(root, limit=50):
+    """Requests PROD sent to DEV (ask / kv_*), newest first."""
+    base = tc.to_dev_dir(root)
+    out = []
+    for rid in reversed(tc.list_ids(base)[-int(limit):]):
+        req = _read_json(tc.id_file(base, rid, tc.MAIN_FILE)) or {}
+        p = req.get("payload") or {}
+        res = _read_json(tc.id_file(base, rid, tc.RESULT_FILE)) or {}
+        out.append({"id": rid, "kind": req.get("kind"), "state": tc.chan_state(base, rid),
+                    "job_id": req.get("job_id"), "host": req.get("host"), "by": req.get("submitted_by"),
+                    "created_at": req.get("created_at"), "question": _cap(p.get("question"), 500),
+                    "key": p.get("key") or p.get("prefix"), "status": res.get("status"),
+                    "answered_by": res.get("answered_by")})
+    return out
+
+
+def overview(root, role):
+    base = tc.jobs_dir(root)
+    counts = tc.count_states(base)
+    jobs = list_jobs(root)
+    running = [j for j in jobs if j["state"] == "running"]
+    last_error = _read_json(os.path.join(root, "agent.last_error.json"))
+    fin = [j for j in jobs if j["state"] == "finished"]
+    by_status = {}
+    for j in fin:
+        by_status[j.get("status") or "unknown"] = by_status.get(j.get("status") or "unknown", 0) + 1
+    scheds = list_schedules(root)
+    info = {"role": role, "root": root, "now": tc.utcnow_iso(), "host": socket.gethostname(),
+            "agent": heartbeat(root), "counts": counts, "running": running,
+            "recent_by_status": by_status, "schedules": len(scheds),
+            "schedules_paused": len([s for s in scheds if s["paused"]]),
+            "schedules_failing": len([s for s in scheds if s.get("last_error")]),
+            "last_agent_error": last_error,
+            "prod_requests_waiting": len([r for r in list_prod_requests(root, 30) if r["state"] == "queued"])}
+    try:
+        import talkdisk_update
+        info["installed"] = talkdisk_update.installed_info(tc.PROJECT_DIR)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import prod_agent
+        info["code_version"] = prod_agent.AGENT_VERSION
+    except Exception:  # noqa: BLE001
+        pass
+    du = shutil.disk_usage(tc.PROJECT_DIR)
+    info["disk"] = {"free_gb": round(du.free / 1e9, 1), "total_gb": round(du.total / 1e9, 1)}
+    info["python"] = sys.version.split()[0]
+    return info
+
+
+# ------------------------------------------------------------------ DEV only
+
+def dev_stats(since=None):
+    import talkdisk_metrics
+    return talkdisk_metrics.stats(since=since)
+
+
+def dev_history(limit=50, op=None):
+    import talkdisk_metrics
+    rows = talkdisk_metrics.history(limit=limit, op=op)
+    keep = ("id", "op", "status", "note", "submitted_by", "created_at", "queue_wait_sec", "approval_wait_sec",
+            "run_sec", "total_sec", "result_rows", "result_truncated", "approved_by", "approval_decision", "error")
+    return [{k: _cap(r.get(k), 300) for k in keep if k in r} for r in rows]
+
+
+def dev_kv():
+    import dev_responder
+    return [{"key": i["key"], "updated_at": i["updated_at"], "updated_by": i["updated_by"],
+             "size": len(json.dumps(i["value"], ensure_ascii=False))}   # keys and sizes only, not the values
+            for i in dev_responder.kv_list()["items"]]
+
+
+def dev_asks(root):
+    import dev_responder
+    return dev_responder.list_asks(root)
+
+
+# ------------------------------------------------------------------ PROD only
+
+def prod_approvals(approval_dir):
+    path = os.path.abspath(os.path.expanduser(approval_dir))
+    out = []
+    if not os.path.isdir(path):
+        return {"dir": path, "pending": out, "exists": False}
+    for n in sorted(os.listdir(path)):
+        if not n.endswith(".request.json"):
+            continue
+        key = n[: -len(".request.json")]
+        if os.path.exists(os.path.join(path, "%s.decision.json" % key)):
+            continue
+        req = _read_json(os.path.join(path, n))
+        if req:
+            req = dict(req, args=_cap_args(req.get("args")),
+                       cli="python src/prod_agent.py approve %s" % req.get("id"))
+            out.append(req)
+    archived = []
+    adir = os.path.join(path, "archive")
+    if os.path.isdir(adir):
+        for n in sorted(os.listdir(adir))[-30:]:
+            if ".decision." in n:
+                d = _read_json(os.path.join(adir, n)) or {}
+                archived.append({"key": d.get("key"), "approved": d.get("approved"), "by": d.get("by"),
+                                 "at": d.get("at"), "reason": d.get("reason")})
+    return {"dir": path, "pending": out, "exists": True, "decided": list(reversed(archived))}
+
+
+def prod_config(root):
+    import talkdisk_ops
+    cfg = {"ops": sorted(talkdisk_ops.OPS)}
+    names = ("TALKDISK_ROOT", "TALKDISK_FILE_ROOTS", "TALKDISK_BLOB_ACCOUNTS", "TALKDISK_UPDATE_KEY")
+    try:
+        import talkdisk_sql
+        talkdisk_sql.load_env_file()
+        cfg["sql_hosts"] = sorted(talkdisk_sql.configured_hosts())
+    except Exception:  # noqa: BLE001
+        cfg["sql_hosts"] = None
+    cfg["env_set"] = {n: bool(os.environ.get(n)) for n in names}       # set / not set: never the values
+    cfg["env_file"] = os.path.exists(os.path.join(tc.PROJECT_DIR, ".env"))
+    cfg["packages"] = {}
+    for mod in ("pyodbc", "pyarrow", "deltalake"):
+        try:
+            __import__(mod)
+            cfg["packages"][mod] = True
+        except Exception:  # noqa: BLE001
+            cfg["packages"][mod] = False
+    cfg["tools"] = {t: bool(shutil.which(t)) for t in ("az", "databricks", "pwsh", "powershell")}
+    return cfg
+
+
+# ------------------------------------------------------------------ HTTP
+
+class Dashboard(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, addr, role, root, approval_dir):
+        super().__init__(addr, Handler)
+        self.role, self.root, self.approval_dir = role, root, approval_dir
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "talkdisk-web"
+
+    def log_message(self, fmt, *args):   # quiet: the dashboard polls every few seconds
+        pass
+
+    def _send(self, code, body, ctype):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False, default=str), "application/json; charset=utf-8")
+
+    def do_GET(self):
+        host = re.sub(r":\d+$", "", self.headers.get("Host") or "")
+        if not self.server.bind_all and host not in ALLOWED_HOSTS:
+            return self._json({"error": "bad host"}, 403)
+        url = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        s = self.server
+        try:
+            if url.path in ("/", "/index.html"):
+                return self._send(200, PAGE.replace("__ROLE__", s.role), "text/html; charset=utf-8")
+            if not url.path.startswith("/api/"):
+                return self._json({"error": "not found"}, 404)
+            name = url.path[5:]
+            if name == "overview":
+                return self._json(overview(s.root, s.role))
+            if name == "jobs":
+                return self._json(list_jobs(s.root, min(int(q.get("limit", MAX_JOBS)), 500)))
+            if name == "job":
+                d = job_detail(s.root, int(q["id"]))
+                return self._json(d if d else {"error": "unknown job"}, 200 if d else 404)
+            if name == "schedules":
+                return self._json(list_schedules(s.root))
+            if name == "prod_requests":
+                return self._json(list_prod_requests(s.root))
+            if name == "agent_log":
+                return self._json({"lines": _tail_file(os.path.join(s.root, "agent.log"))})
+            if s.role == "dev":
+                if name == "stats":
+                    return self._json(dev_stats(q.get("since")))
+                if name == "history":
+                    return self._json(dev_history(min(int(q.get("limit", 50)), 500), q.get("op")))
+                if name == "kv":
+                    return self._json(dev_kv())
+                if name == "asks":
+                    return self._json(dev_asks(s.root))
+            if s.role == "prod":
+                if name == "approvals":
+                    return self._json(prod_approvals(s.approval_dir))
+                if name == "config":
+                    return self._json(prod_config(s.root))
+            return self._json({"error": "not found"}, 404)
+        except (KeyError, ValueError):
+            return self._json({"error": "bad request"}, 400)
+        except Exception as exc:  # noqa: BLE001 - a share blip must not kill the dashboard
+            return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+
+
+def make_server(role, root, port=None, bind="127.0.0.1", bind_all=False,
+                approval_dir=os.path.join("~", ".talkdisk", "approvals")):
+    srv = Dashboard((("" if bind_all else bind), DEFAULT_PORTS[role] if port is None else port),
+                    role, root, approval_dir)
+    srv.bind_all = bind_all
+    return srv
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("role", choices=["dev", "prod"])
+    ap.add_argument("--root", help="shared folder (or env %s)" % tc.ROOT_ENV)
+    ap.add_argument("--port", type=int, help="default: dev 8765, prod 8766")
+    ap.add_argument("--bind-all", action="store_true", help="listen on every interface (NOT advised: no login)")
+    ap.add_argument("--approval-dir", default=os.path.join("~", ".talkdisk", "approvals"),
+                    help="prod: the agent's approval folder (read only, to show what waits)")
+    a = ap.parse_args(argv)
+    root = tc.resolve_root(a.root)
+    srv = make_server(a.role, root, a.port, bind_all=a.bind_all, approval_dir=a.approval_dir)
+    print("talkdisk %s dashboard on http://127.0.0.1:%d  (read-only, root=%s)" % (a.role, srv.server_address[1], root))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+# ------------------------------------------------------------------ the page (one file, no external assets)
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>talkdisk __ROLE__</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1c2430;--mut:#667085;--line:#e3e7ed;--ok:#157f4b;--bad:#c4321c;--warn:#a86a00;--acc:#2456d6;--chip:#eef1f6}
+@media (prefers-color-scheme:dark){:root{--bg:#10141a;--card:#181e27;--fg:#e6eaf0;--mut:#8b96a8;--line:#2a3340;--ok:#4cc38a;--bad:#ff7b66;--warn:#e0a84a;--acc:#7da2ff;--chip:#222b38}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,Segoe UI,sans-serif}
+header{display:flex;gap:16px;align-items:center;padding:10px 20px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2;flex-wrap:wrap}
+h1{font-size:16px;margin:0}.role{background:var(--acc);color:#fff;border-radius:4px;padding:1px 8px;font-size:12px;text-transform:uppercase}
+nav{display:flex;gap:4px;flex-wrap:wrap}nav button{background:none;border:0;color:var(--mut);padding:6px 12px;border-radius:6px;cursor:pointer;font:inherit}
+nav button.on{background:var(--chip);color:var(--fg);font-weight:600}.sp{flex:1}.mut{color:var(--mut)}
+main{padding:20px;max-width:1300px;margin:0 auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}.card .k{color:var(--mut);font-size:12px}.card .v{font-size:22px;font-weight:600}
+.card .s{font-size:12px;color:var(--mut)}table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;color:var(--mut);font-weight:600;background:var(--chip)}
+tr.click{cursor:pointer}tr.click:hover{background:var(--chip)}.pill{display:inline-block;padding:0 8px;border-radius:10px;font-size:12px;background:var(--chip)}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.pill.ok{background:color-mix(in srgb,var(--ok) 15%,transparent)}.pill.bad{background:color-mix(in srgb,var(--bad) 15%,transparent)}.pill.warn{background:color-mix(in srgb,var(--warn) 18%,transparent)}
+pre{background:var(--chip);padding:10px;border-radius:6px;overflow:auto;max-height:340px;margin:6px 0;white-space:pre-wrap;word-break:break-word;font:12px/1.4 ui-monospace,Consolas,monospace}
+h2{font-size:14px;margin:18px 0 8px}.bar{height:8px;background:var(--chip);border-radius:4px;min-width:90px}.bar i{display:block;height:100%;background:var(--acc);border-radius:4px}
+.banner{padding:10px 14px;border-radius:8px;margin-bottom:12px;border:1px solid var(--bad);color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent)}
+.banner.warn{border-color:var(--warn);color:var(--warn);background:color-mix(in srgb,var(--warn) 10%,transparent)}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0}dt{color:var(--mut)}dd{margin:0;word-break:break-word}
+.tip{font-size:12px;color:var(--mut);margin-top:6px}input,select{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
+#drawer{position:fixed;top:0;right:0;width:min(640px,100%);height:100%;background:var(--card);border-left:1px solid var(--line);padding:18px;overflow:auto;transform:translateX(100%);transition:.15s;z-index:5}
+#drawer.open{transform:none;box-shadow:-8px 0 30px rgba(0,0,0,.2)}#drawer .x{float:right;cursor:pointer;background:none;border:0;color:var(--mut);font-size:20px}
+</style></head><body>
+<header><h1>talkdisk</h1><span class="role">__ROLE__</span><nav id="nav"></nav><span class="sp"></span>
+<span class="mut" id="stamp"></span><label class="mut"><input type="checkbox" id="auto" checked> auto-refresh</label></header>
+<main id="main"></main><aside id="drawer"></aside>
+<script>
+const ROLE="__ROLE__";
+const TABS=[["overview","Overview"],["jobs","Jobs"],["schedules","Schedules"]]
+ .concat(ROLE==="dev"?[["stats","Stats"],["history","History"],["requests","From prod"]]:[["approvals","Approvals"],["requests","To dev"],["log","Agent log"],["config","Config"]]);
+let tab=location.hash.slice(1)||"overview";if(!TABS.some(t=>t[0]===tab))tab="overview";
+const $=s=>document.querySelector(s);
+const esc=v=>String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const api=async p=>{const r=await fetch("/api/"+p);const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j};
+const dur=s=>s==null?"":s<1?(s*1000).toFixed(0)+" ms":s<90?s.toFixed(1)+" s":s<5400?(s/60).toFixed(1)+" min":(s/3600).toFixed(1)+" h";
+const ago=iso=>{if(!iso)return"";const s=(Date.now()-Date.parse(iso))/1000;return isNaN(s)?esc(iso):(s<0?"in "+dur(-s):dur(s)+" ago")};
+const kb=b=>b==null?"":b<1024?b+" B":b<1048576?(b/1024).toFixed(1)+" KB":(b/1048576).toFixed(1)+" MB";
+const pill=(t,c)=>`<span class="pill ${c||cls(t)}">${esc(t==null?"":t)}</span>`;
+function cls(s){s=String(s);return /^(ok|finished|active|approved|true)$/.test(s)?"ok":/fail|error|reject|timeout|cancel|expired|declin|false/.test(s)?"bad":/run|wait|queue|await|pending|paused/.test(s)?"warn":""}
+const card=(k,v,s,c)=>`<div class="card"><div class="k">${esc(k)}</div><div class="v ${c||""}">${v}</div><div class="s">${s||""}</div></div>`;
+const table=(heads,rows,empty)=>rows.length?`<table><tr>${heads.map(h=>`<th>${h}</th>`).join("")}</tr>${rows.join("")}</table>`:`<p class="mut">${empty||"Nothing to show."}</p>`;
+const dl=o=>`<dl>${Object.entries(o).filter(([,v])=>v!=null&&v!=="").map(([k,v])=>`<dt>${esc(k)}</dt><dd>${typeof v==="object"?`<pre>${esc(JSON.stringify(v,null,2))}</pre>`:esc(v)}</dd>`).join("")}</dl>`;
+
+const V={
+async overview(){const o=await api("overview"),a=o.agent,c=o.counts;let h="";
+ if(!a.alive)h+=`<div class="banner">Prod agent is not alive${a.heartbeat?` (last heartbeat ${ago(a.heartbeat)})`:" (no heartbeat file yet)"}. Jobs will wait in the queue.</div>`;
+ if(a.heartbeat&&!a.layout_ok)h+=`<div class="banner">Agent folder layout ${a.layout} differs from this code: update PROD.</div>`;
+ if(o.last_agent_error)h+=`<div class="banner warn">Last agent error: <pre>${esc(JSON.stringify(o.last_agent_error,null,2))}</pre></div>`;
+ if(c.awaiting_approval)h+=`<div class="banner warn">${c.awaiting_approval} job(s) waiting for a person on PROD to approve.</div>`;
+ h+=`<div class="grid">`+card("Agent",a.alive?"alive":"down",a.heartbeat?"heartbeat "+ago(a.heartbeat)+(a.host?" · "+esc(a.host):""):"",a.alive?"ok":"bad")
+  +card("Queued",c.queued,"waiting for the agent",c.queued?"warn":"")+card("Running",c.running,o.running.map(j=>"#"+j.id+" "+esc(j.op)).join(", "))
+  +card("Awaiting approval",c.awaiting_approval,"",c.awaiting_approval?"warn":"")+card("Finished",c.finished,"kept for 24 h")
+  +card("Schedules",o.schedules,o.schedules_paused+" paused · "+o.schedules_failing+" failing",o.schedules_failing?"bad":"")
+  +(ROLE==="dev"?card("Asks from prod",o.prod_requests_waiting,"not answered yet",o.prod_requests_waiting?"warn":""):card("Requests to dev",o.prod_requests_waiting,"not answered yet"))
+  +card("Disk free",o.disk.free_gb+" GB","of "+o.disk.total_gb+" GB (this machine)")+`</div>`;
+ const st=Object.entries(o.recent_by_status);
+ h+=`<h2>Recent results (last ${st.reduce((n,x)=>n+x[1],0)} finished jobs)</h2><p>${st.length?st.map(([k,v])=>pill(k)+" "+v).join(" &nbsp; "):'<span class="mut">none</span>'}</p>`;
+ h+=`<h2>This machine</h2>`+dl({role:o.role,host:o.host,shared_folder:o.root,python:o.python,code_version:o.code_version,installed_package:o.installed})
+ return h},
+async jobs(){const j=await api("jobs");return `<div class="tip">Newest ${j.length} jobs in the shared folder. Click a row for the log and error. Result data is never shown here.</div>`+
+ table(["ID","Op","State","Status","Queue","By","Created","Run","Rows","Note"],j.map(x=>`<tr class="click" onclick="job(${x.id})"><td>${x.id}</td><td>${esc(x.op)}</td><td>${pill(x.stopping&&x.state!=="finished"?"stopping":x.state)}</td><td>${x.status?pill(x.status):""}</td><td>${esc(x.queue)}</td><td>${esc(x.by)}</td><td title="${esc(x.created_at)}">${ago(x.created_at)}</td><td>${dur(x.duration_sec)}</td><td>${x.rows==null?"":x.rows+(x.truncated?" (cut)":"")}</td><td>${esc(x.note)}</td></tr>`))},
+async schedules(){const s=await api("schedules");return table(["ID","Op","Cron","Status","Next run","Last run","Runs","Last runs","Note"],s.map(x=>`<tr><td>${x.id}</td><td>${esc(x.op)}</td><td><code>${esc(x.cron)}</code> ${esc(x.tz)}<div class="mut">until ${esc(x.until)}</div></td><td>${pill(x.paused?"paused":x.status)}${x.paused_reason?`<div class="mut">${esc(x.paused_reason)}</div>`:""}${x.last_error?`<div class="bad">${esc(JSON.stringify(x.last_error))}</div>`:""}</td><td>${x.next_run?esc(x.next_run):""}</td><td>${ago(x.last_run_at)} ${x.last_status?pill(x.last_status):""}</td><td>${x.run_count==null?"":x.run_count}</td><td>${x.runs.map(r=>pill(r.status)).join(" ")}</td><td>${esc(x.note)}</td></tr>`),"No schedules.")},
+async stats(){const s=await api("stats");const ops=Object.entries(s.operations);
+ const mx=Math.max(1,...ops.map(([,o])=>o.run_sec.p95||0));
+ return `<h2>Operations (all recorded jobs)</h2>`+table(["Op","Count","Success","Queue p50","Approval p50","Run p50","Run p95","Rows p50","Max result","Cut"],ops.map(([k,o])=>`<tr><td>${esc(k)}</td><td>${o.count}</td><td class="${o.success_rate==null?"":o.success_rate<.9?"bad":"ok"}">${o.success_rate==null?"":(o.success_rate*100).toFixed(0)+"%"}</td><td>${dur(o.queue_wait_sec.p50)}</td><td>${dur(o.approval_wait_sec.p50)}</td><td>${dur(o.run_sec.p50)}</td><td><div class="bar"><i style="width:${((o.run_sec.p95||0)/mx*100).toFixed(0)}%"></i></div>${dur(o.run_sec.p95)}</td><td>${o.rows_p50==null?"":o.rows_p50}</td><td>${kb(o.result_bytes_max)}</td><td>${o.truncated||""}</td></tr>`),"No data yet (the MCP server syncs results into jobs.db).")+
+ `<h2>Scheduled runs</h2>`+table(["Op","Runs","Success","Run p50","Run p95"],Object.entries(s.schedules).map(([k,o])=>`<tr><td>${esc(k)}</td><td>${o.runs}</td><td>${(o.success_rate*100).toFixed(0)}%</td><td>${dur(o.run_sec_p50)}</td><td>${dur(o.run_sec_p95)}</td></tr>`),"No scheduled runs recorded.")},
+async history(){const h=await api("history?limit=100");return table(["ID","Op","Status","Queue","Approval","Run","Total","Rows","By","Created","Note / error"],h.map(r=>`<tr><td>${r.id}</td><td>${esc(r.op)}</td><td>${r.status?pill(r.status):pill("pending","warn")}</td><td>${dur(r.queue_wait_sec)}</td><td>${dur(r.approval_wait_sec)}</td><td>${dur(r.run_sec)}</td><td>${dur(r.total_sec)}</td><td>${r.result_rows==null?"":r.result_rows}</td><td>${esc(r.submitted_by)}</td><td>${ago(r.created_at)}</td><td>${esc(r.error||r.note)}</td></tr>`),"No history yet.")},
+async requests(){const r=await api("prod_requests");let h="";
+ if(ROLE==="dev"){const asks=await api("asks");h+=`<h2>Questions waiting for your answer</h2>`+table(["ID","Job","Question","From","Asked"],asks.map(a=>`<tr><td>${a.id}</td><td>${a.job_id==null?"":a.job_id}</td><td>${esc(a.question)}<div class="mut">${esc(a.context)}</div></td><td>${esc(a.from)}</td><td>${ago(a.created_at)}</td></tr>`),"None. Answer with the dev_reply MCP tool.");
+  const kv=await api("kv");h+=`<h2>KV store (keys only)</h2>`+table(["Key","Size","Updated","By"],kv.map(k=>`<tr><td>${esc(k.key)}</td><td>${kb(k.size)}</td><td>${ago(k.updated_at)}</td><td>${esc(k.updated_by)}</td></tr>`),"Empty.")}
+ return h+`<h2>Requests from prod (latest ${r.length})</h2>`+table(["ID","Kind","State","Status","Job","From","Created","Question / key"],r.map(x=>`<tr><td>${x.id}</td><td>${esc(x.kind)}</td><td>${pill(x.state)}</td><td>${x.status?pill(x.status):""}</td><td>${x.job_id==null?"":x.job_id}</td><td>${esc(x.host)} ${esc(x.by)}</td><td>${ago(x.created_at)}</td><td>${esc(x.question||x.key)}</td></tr>`),"No requests.")},
+async approvals(){const a=await api("approvals");let h=`<div class="tip">Read-only. Approve or reject in a PROD terminal: <code>python src/prod_agent.py approvals</code>. Approvals folder: ${esc(a.dir)}</div>`;
+ if(!a.exists)h+=`<p class="mut">The approvals folder does not exist yet (nothing was ever gated).</p>`;
+ h+=`<h2>Waiting (${a.pending.length})</h2>`+(a.pending.length?a.pending.map(r=>{const args=Object.assign({},r.args),sc=args.script;delete args.script;return `<div class="card" style="margin-bottom:10px"><b>${esc(r.key)}</b> ${pill(r.op,"warn")} <span class="mut">by ${esc(r.submitted_by)} · requested ${ago(r.requested_at)}</span>${r.kind==="schedule"?`<div>cron <code>${esc(r.cron)}</code> ${esc(r.tz)} until ${esc(r.until)}</div>`:""}${r.note?`<div>${esc(r.note)}</div>`:""}${Object.keys(args).length?`<pre>${esc(JSON.stringify(args,null,2))}</pre>`:""}${sc!=null?`<pre>${esc(sc)}</pre>`:""}<div class="tip">Review the full text in the terminal before approving: <code>${esc(r.cli)}</code></div></div>`}).join(""):`<p class="mut">Nothing is waiting.</p>`);
+ return h+`<h2>Recently decided</h2>`+table(["Key","Decision","By","At","Reason"],(a.decided||[]).map(d=>`<tr><td>${esc(d.key)}</td><td>${pill(d.approved?"approved":"rejected")}</td><td>${esc(d.by)}</td><td>${ago(d.at)}</td><td>${esc(d.reason)}</td></tr>`),"No decisions archived.")},
+async log(){const l=await api("agent_log");return `<div class="tip">Last lines of agent.log (audit log written by the agent).</div><pre style="max-height:70vh">${esc(l.lines.join("\n"))}</pre>`},
+async config(){const c=await api("config");const yes=b=>pill(b?"set":"missing",b?"ok":"warn");
+ return `<h2>Allowed operations (${c.ops.length})</h2><p>${c.ops.map(o=>pill(o,"")).join(" ")}</p><h2>Environment (names only, values are never shown)</h2>`+dl(Object.fromEntries(Object.entries(c.env_set).map(([k,v])=>[k,v?"set":"MISSING"])))+
+ `<p class="tip">.env file next to src/: ${c.env_file?"found":"not found"}</p><h2>SQL hosts configured</h2><p>${c.sql_hosts&&c.sql_hosts.length?c.sql_hosts.map(h=>pill(h,"")).join(" "):'<span class="mut">none / unknown</span>'}</p><h2>Python packages</h2><p>${Object.entries(c.packages).map(([k,v])=>pill(k+(v?"":" missing"),v?"ok":"warn")).join(" ")}</p><h2>Command line tools on PATH</h2><p>${Object.entries(c.tools).map(([k,v])=>pill(k+(v?"":" missing"),v?"ok":"warn")).join(" ")}</p>`}
+};
+async function job(id){const d=$("#drawer");d.className="open";d.innerHTML="Loading...";
+ try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
+  `<h2>Arguments</h2><pre>${esc(JSON.stringify(j.args,null,2))}</pre>`+(j.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(j.error,null,2))}</pre>`:"")+`<h2>Log</h2><pre>${esc((j.log||[]).join("\n")||"(empty)")}</pre>`}
+ catch(e){d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><p class="bad">${esc(e.message)}</p>`}}
+async function render(){try{$("#main").innerHTML=await V[tab]();$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){$("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
+function nav(){$("#nav").innerHTML=TABS.map(t=>`<button class="${t[0]===tab?"on":""}" onclick="go('${t[0]}')">${t[1]}</button>`).join("")}
+function go(t){tab=t;location.hash=t;nav();render()}
+nav();render();setInterval(()=>{if($("#auto").checked&&!$("#drawer").classList.contains("open"))render()},5000);
+</script></body></html>
+"""
+
+if __name__ == "__main__":
+    sys.exit(main())

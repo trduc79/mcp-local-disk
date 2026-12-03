@@ -1,0 +1,102 @@
+"""Read-only web dashboard: JSON endpoints, host check, no result data, no HTML injection, no writes."""
+import json
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+import dev_client as dc
+import talkdisk_common as tc
+import talkdisk_web as tw
+
+
+@pytest.fixture
+def serve(env):
+    servers = []
+
+    def start(role):
+        srv = tw.make_server(role, env.root, port=0, approval_dir=env.approval_dir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        servers.append(srv)
+        return "http://127.0.0.1:%d" % srv.server_address[1]
+    yield start
+    for s in servers:
+        s.shutdown()
+        s.server_close()
+
+
+def get(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def test_pages_and_overview_both_roles(env, agent, serve):
+    agent()
+    for role in ("dev", "prod"):
+        base = serve(role)
+        code, html = get(base + "/")
+        assert code == 200 and 'const ROLE="%s"' % role in html and "<script src" not in html
+        code, body = get(base + "/api/overview")
+        o = json.loads(body)
+        assert code == 200 and o["agent"]["alive"] and o["role"] == role and "disk" in o
+
+
+def test_jobs_listing_detail_and_no_result_data(env, agent, serve):
+    (env.files / "secret.csv").write_text("x")
+    agent()
+    j = dc.submit(env.root, "file.list", {"path": str(env.files)}, note="<img src=x onerror=alert(1)>")
+    assert dc.get_result(env.root, j, wait=20, poll=0.1)["status"] == "ok"
+    base = serve("prod")
+    jobs = json.loads(get(base + "/api/jobs")[1])
+    assert jobs[0]["id"] == j and jobs[0]["state"] == "finished" and jobs[0]["status"] == "ok"
+    code, body = get(base + "/api/job?id=%d" % j)
+    assert code == 200 and "secret.csv" not in body           # result data is never served
+    assert json.loads(body)["log"]
+    assert get(base + "/api/job?id=999")[0] == 404
+    assert get(base + "/api/job?id=abc")[0] == 400
+    # the page renders everything through esc(): the note reaches the browser as JSON text only
+    assert "innerHTML" in get(base + "/")[1] and "const esc=" in get(base + "/")[1]
+
+
+def test_rejects_foreign_host_header(env, serve):
+    base = serve("dev")
+    assert get(base + "/api/overview", {"Host": "evil.example.com"})[0] == 403
+    assert get(base + "/api/overview", {"Host": "localhost:8765"})[0] == 200
+
+
+def test_role_specific_endpoints(env, serve):
+    dev, prod = serve("dev"), serve("prod")
+    assert get(dev + "/api/stats")[0] == 200 and get(dev + "/api/history")[0] == 200
+    assert get(dev + "/api/approvals")[0] == 404 and get(prod + "/api/stats")[0] == 404
+    assert get(dev + "/api/kv")[0] == 200 and get(dev + "/api/asks")[0] == 200
+    code, body = get(prod + "/api/config")
+    cfg = json.loads(body)
+    assert code == 200 and "file.list" in cfg["ops"] and all(isinstance(v, bool) for v in cfg["env_set"].values())
+
+
+def test_approvals_listed_read_only(env, serve):
+    import prod_agent as pa
+    ap = pa.Approvals(env.approval_dir)
+    ap.request("job-7", {"key": "job-7", "id": 7, "op": "powershell.run", "args": {"script": "Get-Date"},
+                         "hash": "h", "submitted_by": "dev", "requested_at": tc.utcnow_iso()})
+    base = serve("prod")
+    a = json.loads(get(base + "/api/approvals")[1])
+    assert a["pending"][0]["key"] == "job-7" and "approve 7" in a["pending"][0]["cli"]
+    # GET only: there is no endpoint that approves
+    req = urllib.request.Request(base + "/api/approve", method="POST")
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req)
+    assert e.value.code == 501 and ap.decision("job-7") is None
+
+
+def test_schedules_and_prod_requests(env, serve):
+    sid = dc.schedule_add(env.root, "*/5 * * * *", "file.list", {"path": str(env.files)}, note="n")
+    base = serve("dev")
+    s = json.loads(get(base + "/api/schedules")[1])
+    assert s[0]["cron"] == "*/5 * * * *" and s[0]["op"] == "file.list"
+    assert get(base + "/api/prod_requests")[0] == 200 and get(base + "/api/agent_log")[0] == 200
