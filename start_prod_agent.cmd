@@ -6,7 +6,7 @@ REM Extra arguments are passed through, e.g.:  start_prod_agent.cmd --allow "sql
 setlocal
 cd /d "%~dp0"
 if not exist ".env" (
-  echo [talkdisk] .env not found next to src\prod_agent.py (in the project folder) - copy .env.example to .env and fill it in.
+  echo [talkdisk] .env not found next to src\prod_agent.py, in the project folder: copy .env.example to .env and fill it in.
   exit /b 1
 )
 REM Shared folder: environment variable > TALKDISK_ROOT in .env > RDP default.
