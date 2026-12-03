@@ -636,9 +636,28 @@ class Agent:
 
     def enforce_stop_files(self):
         """stop.json (written by DEV in the job's incoming folder) is authoritative: kill the running job if
-        it appears, even when the ping that usually accompanies it was lost."""
+        it appears, even when the ping that usually accompanies it was lost.
+        A scheduled run has its own marker, schedules/<id>/stop.json (dashboard "force stop"): kill the run
+        that is going now and delete the marker, so it never hits a later run."""
         with self._lock:
             cur = self.current
+            if cur and cur.get("schedule"):
+                sid = cur["id"]
+                ctl = self._runs.get(sid)
+                stop_p = tc.id_file(self.sched_dir, sid, tc.STOP_FILE)
+                if ctl is not None and not ctl.event.is_set() and os.path.exists(stop_p):
+                    try:
+                        req = tc.read_json(stop_p)
+                    except (FileNotFoundError, ValueError):
+                        req = {}
+                    reason = str((req or {}).get("reason") or "force stopped from the dashboard")
+                    log(self.root, "STOP schedule=%s run force stopped by %s" % (sid, (req or {}).get("by")))
+                    ctl.stop(reason)
+                    try:
+                        os.remove(stop_p)
+                    except OSError:
+                        pass
+                return
             jid = cur["id"] if cur and not cur.get("schedule") else None
             ctl = self._runs.get(jid) if jid is not None else None
             if ctl is None or ctl.event.is_set():
@@ -1041,6 +1060,10 @@ class Agent:
                 self._sched_write(sid, state)
                 log(self.root, "SCHED DISABLED id=%s until=%s by=%s reason=%r" % (
                     sid, pause["until"] or "enabled", pause["by"], pause["reason"]))
+            try:    # a paused schedule does not run: drop a pending retry rather than fire it on resume
+                os.remove(tc.id_file(self.sched_dir, sid, tc.RETRY_FILE))
+            except OSError:
+                pass
             return
         if state.get("status") == "disabled":
             state.pop("disabled_until", None)
@@ -1058,15 +1081,32 @@ class Agent:
                 return
             approval = {"by": d["by"], "at": d["at"]}
         state["status"] = "active"
+        if not state.get("next_run"):   # new schedule, or just resumed from a pause (which clears it)
+            state["next_run"] = cron.next_after(self._now(tz)).strftime("%Y-%m-%dT%H:%M") + (
+                "Z" if tz == "utc" else " (prod local)")
+            self._sched_write(sid, state)
         due = (cron.matches(now) and minute != state.get("last_fired_minute")
                and minute > state.get("registered_minute", ""))
-        if due:
-            state["last_fired_minute"] = minute
+        retry_p = tc.id_file(self.sched_dir, sid, tc.RETRY_FILE)    # dashboard "Retry": one extra run right now
+        retry = os.path.exists(retry_p)
+        if retry:
+            try:
+                os.remove(retry_p)
+            except OSError:
+                pass
+        if due or retry:
+            if due:
+                state["last_fired_minute"] = minute
             self._sched_write(sid, state)  # record before running: never double-fire
-            log(self.root, "SCHED RUN id=%s minute=%s op=%s" % (sid, minute, sched["op"]))
-            run_dir = os.path.join(tc.id_dir(self.sched_dir, sid), "runs",
-                                   minute.replace("-", "").replace(":", ""))
+            log(self.root, "SCHED RUN id=%s minute=%s op=%s%s" % (sid, minute, sched["op"],
+                                                                  "" if due else " (retry from dashboard)"))
+            run_name = minute.replace("-", "").replace(":", "") + ("" if due else "r" + now.strftime("%S"))
+            run_dir = os.path.join(tc.id_dir(self.sched_dir, sid), "runs", run_name)
             os.makedirs(run_dir, exist_ok=True)
+            try:    # a stop marker left from before this run must not kill it
+                os.remove(tc.id_file(self.sched_dir, sid, tc.STOP_FILE))
+            except OSError:
+                pass
             ctl = RunControl()
             with self._lock:
                 self._runs[sid] = ctl

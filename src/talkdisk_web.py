@@ -173,6 +173,7 @@ def job_detail(root, jid):
 def list_schedules(root):
     sdir = tc.schedules_dir(root)
     out = []
+    alive_agents = [a for a in tc.list_agents(root) if a.get("alive")]
     for sid in tc.list_ids(sdir):
         folder = tc.id_dir(sdir, sid)
         main = _read_json(os.path.join(folder, tc.MAIN_FILE))
@@ -188,6 +189,8 @@ def list_schedules(root):
                 paused = tc.parse_iso(ctl["until"]) > datetime.now(timezone.utc)
             except ValueError:
                 pass
+        running = any((a.get("running") or {}).get("schedule") and (a.get("running") or {}).get("id") == sid
+                      for a in alive_agents)
         runs = []
         rdir = os.path.join(folder, "runs")
         names = sorted(n for n in os.listdir(rdir) if os.path.isdir(os.path.join(rdir, n)))[-5:] \
@@ -197,14 +200,50 @@ def list_schedules(root):
             code = tc.read_finished(os.path.join(rdir, n))
             runs.append({"run": n, "status": (res or {}).get("status", "running" if code is None else "failed"),
                          "duration_sec": (res or {}).get("duration_sec"), "finish_code": code})
-        out.append({"id": sid, "op": main.get("op"), "args": _cap_args(main.get("args")), "note": main.get("note"),
+        out.append({"id": sid, "op": main.get("op"), "args": _cap_args(main.get("args")), "note": main.get("note"), "timeout": main.get("timeout"),
                     "cron": when.get("cron"), "tz": when.get("tz"), "until": when.get("until"),
                     "status": state.get("status", "pending"), "next_run": None if paused else state.get("next_run"),
                     "last_run_at": state.get("last_run_at"), "last_status": state.get("last_status"),
                     "run_count": state.get("run_count"), "last_error": state.get("last_error"),
-                    "paused": paused, "paused_until": ctl.get("until") if paused else None,
+                    "running": running, "paused": paused, "paused_until": ctl.get("until") if paused else None,
                     "paused_reason": ctl.get("reason") if paused else None, "runs": runs})
     return out
+
+
+_RUN_RE = re.compile(r"^[0-9A-Za-z]{1,32}$")
+MAX_RUNS_LISTED = 100
+
+
+def schedule_detail(root, sid, run=None):
+    """One schedule: its input (op + args) and its runs; with `run`, one run's log, error and result metadata.
+    Like job_detail, the result DATA (and stdout/stderr) is never returned, only facts about it."""
+    sched = next((x for x in list_schedules(root) if x["id"] == sid), None)
+    if sched is None:
+        return None
+    rdir = os.path.join(tc.id_dir(tc.schedules_dir(root), sid), "runs")
+    if run is not None:
+        folder = os.path.join(rdir, run)
+        if not _RUN_RE.match(run) or not os.path.isdir(folder):
+            return None
+        res = _read_json(os.path.join(folder, tc.RESULT_FILE))
+        code = tc.read_finished(folder)
+        out = {"schedule": sid, "run": run, "op": sched["op"], "finish_code": code,
+               "status": (res or {}).get("status", "running" if code is None else "failed"),
+               "log": tc.tail_log(folder, 200), "error": _read_json(os.path.join(folder, tc.ERROR_FILE))}
+        if res:
+            out["result_meta"] = {k: v for k, v in res.items() if k not in ("data", "stdout", "stderr")
+                                  and not isinstance(v, (dict, list))}
+            out["rows"], out["truncated"] = _rows_of(res)
+        return out
+    names = sorted(n for n in os.listdir(rdir) if os.path.isdir(os.path.join(rdir, n))) if os.path.isdir(rdir) else []
+    runs = []
+    for n in reversed(names[-MAX_RUNS_LISTED:]):
+        res = _read_json(os.path.join(rdir, n, tc.RESULT_FILE))
+        code = tc.read_finished(os.path.join(rdir, n))
+        rows, _ = _rows_of(res) if res else (None, None)
+        runs.append({"run": n, "status": (res or {}).get("status", "running" if code is None else "failed"),
+                     "duration_sec": (res or {}).get("duration_sec"), "finish_code": code, "rows": rows})
+    return dict(sched, runs=runs, runs_total=len(names))
 
 
 def list_prod_requests(root, limit=50):
@@ -526,6 +565,9 @@ class Handler(BaseHTTPRequestHandler):
                 d = _read_json(_detail_path(jid)) if snap else None    # finished jobs: stored locally
                 d = d or job_detail(s.root, jid)
                 return self._json(d if d else {"error": "unknown job"}, 200 if d else 404)
+            if name == "schedule":   # detail is read from the share on demand (like a job not yet stored locally)
+                d = schedule_detail(s.root, int(q["id"]), q.get("run"))
+                return self._json(d if d else {"error": "unknown schedule or run"}, 200 if d else 404)
             if name == "schedules":
                 return self._json(snap["schedules"] if snap else list_schedules(s.root))
             if name == "prod_requests":
@@ -557,6 +599,70 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
 
 
+def _schedule_exists(root, sid):
+    sdir = tc.schedules_dir(root)
+    return all(os.path.exists(tc.id_file(sdir, sid, n)) for n in (tc.MAIN_FILE, tc.SCHEDULE_FILE))
+
+
+def schedule_set_paused(root, sid, paused, role):
+    """Pause (until enabled) or enable a schedule: the same control file `dev_client schedule disable/enable` uses.
+    Lives here (not dev_client) because the PROD dashboard has no dev_client; both see the same share."""
+    if not _schedule_exists(root, sid):
+        raise ValueError("schedule %s not found" % sid)
+    path = tc.id_file(tc.schedules_dir(root), sid, tc.CONTROL_FILE)
+    if not paused:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    tc.write_json_atomic(path, {"id": int(sid), "disabled": True, "until": None,
+                                "set_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                "set_by": getpass.getuser(), "reason": "paused from %s dashboard" % role})
+
+
+class ScheduleConflict(Exception):
+    """The schedule is not in a state where the action makes sense (HTTP 409)."""
+
+
+def schedule_signal(root, sid, stop, role):
+    """Force stop the run that is going now (stop=True) or queue one extra run now (stop=False) by dropping a
+    marker file in the schedule's folder; the PROD agent acts on it within a second or two. Only offered when it
+    makes sense: stop needs a running run, retry needs an idle, active, enabled schedule whose last run failed."""
+    s = next((x for x in list_schedules(root) if x["id"] == sid), None)
+    if s is None:
+        raise ValueError("schedule %s not found" % sid)
+    who = "%s dashboard (%s)" % (role, getpass.getuser())
+    if stop:
+        if not s["running"]:
+            raise ScheduleConflict("schedule %s has no run in progress" % sid)
+        tc.write_json_atomic(tc.id_file(tc.schedules_dir(root), sid, tc.STOP_FILE),
+                             {"reason": "force stopped from the dashboard", "by": who, "at": tc.utcnow_iso()})
+        return {"id": sid, "action": "stop"}
+    if s["running"]:
+        raise ScheduleConflict("schedule %s is running; stop it first" % sid)
+    if s["paused"] or s["status"] != "active":
+        raise ScheduleConflict("schedule %s is %s: enable it before retrying" % (sid, "paused" if s["paused"] else s["status"]))
+    if not s["runs"] or s["runs"][0]["status"] == "ok":
+        raise ScheduleConflict("the last run of schedule %s did not fail" % sid)
+    tc.write_json_atomic(tc.id_file(tc.schedules_dir(root), sid, tc.RETRY_FILE),
+                         {"by": who, "at": tc.utcnow_iso()})
+    return {"id": sid, "action": "retry"}
+
+
+def schedule_remove(root, sid):
+    """Delete a schedule (definition first: the agent sees it vanish). True if it existed."""
+    sdir = tc.schedules_dir(root)
+    removed = False
+    for name in (tc.SCHEDULE_FILE, tc.MAIN_FILE, tc.CONTROL_FILE):
+        try:
+            os.remove(tc.id_file(sdir, sid, name))
+            removed = removed or name != tc.CONTROL_FILE
+        except FileNotFoundError:
+            pass
+    return removed
+
+
 def _post_allowed(handler):
     """Host allowed, Origin (when sent) is this very server, token matches."""
     srv = handler.server
@@ -577,7 +683,9 @@ def _do_post(self):
     except ValueError:
         n = 0
     raw = self.rfile.read(min(n, 10_000))
-    allowed = {"dev": ("/api/update", "/api/stop_agent", "/api/schedule_pause"), "prod": ("/api/approve", "/api/reject")}[s.role] \
+    allowed = {"dev": ("/api/update", "/api/stop_agent", "/api/schedule_pause", "/api/schedule_delete",
+                      "/api/schedule_stop", "/api/schedule_retry"), "prod": ("/api/approve", "/api/reject", "/api/schedule_pause", "/api/schedule_delete",
+                       "/api/schedule_stop", "/api/schedule_retry")}[s.role] \
         if s.role in ("dev", "prod") else ()
     if url.path not in allowed:
         return self._json({"error": "not implemented"}, 501)
@@ -600,13 +708,29 @@ def _do_post(self):
             return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
     if url.path == "/api/schedule_pause":
         try:   # writes only the schedule's pause switch (control file), same as `dev_client schedule disable/enable`
-            import dev_client
             sid = int(body.get("id"))
-            if body.get("paused"):
-                dev_client.schedule_disable(s.root, sid, reason="paused from dashboard")
-            else:
-                dev_client.schedule_enable(s.root, sid)
+            schedule_set_paused(s.root, sid, bool(body.get("paused")), s.role)
             return self._json({"ok": True, "id": sid, "paused": bool(body.get("paused"))})
+        except (ValueError, TypeError) as exc:
+            return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    if url.path in ("/api/schedule_stop", "/api/schedule_retry"):
+        try:
+            return self._json(dict(ok=True, **schedule_signal(s.root, int(body.get("id")),
+                                                              url.path == "/api/schedule_stop", s.role)))
+        except ScheduleConflict as exc:
+            return self._json({"error": str(exc)}, 409)
+        except (ValueError, TypeError) as exc:
+            return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    if url.path == "/api/schedule_delete":
+        try:   # same as `dev_client schedule remove`: the agent sees the definition vanish
+            sid = int(body.get("id"))
+            if not schedule_remove(s.root, sid):
+                return self._json({"error": "schedule %s not found" % sid}, 404)
+            return self._json({"ok": True, "id": sid})
         except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
         except OSError as exc:
@@ -706,7 +830,18 @@ PAGE = r"""<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,Segoe UI,sans-serif}
 header{display:flex;gap:16px;align-items:center;padding:10px 20px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2;flex-wrap:wrap}
 h1{font-size:16px;margin:0}.role{background:var(--acc);color:#fff;border-radius:4px;padding:1px 8px;font-size:12px;text-transform:uppercase}
+/* buttons in the page body and the drawer (zero specificity: .sw .stp .rty .del .x etc. override it) */
+:where(main,#drawer) button{font:inherit;font-size:13px;font-weight:500;padding:5px 14px;border-radius:7px;border:1px solid var(--line);background:var(--chip);color:var(--fg);cursor:pointer;transition:background .15s,border-color .15s,color .15s,box-shadow .15s}
+:where(main,#drawer) button:hover:not(:disabled){border-color:var(--acc);box-shadow:0 1px 6px rgba(0,0,0,.18)}
+:where(main,#drawer) button:active:not(:disabled){transform:translateY(1px)}
+:where(main,#drawer) button:disabled{opacity:.5;cursor:default}
+:where(main,#drawer) button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button.btn.warn{background:transparent;border-color:var(--warn);color:var(--warn)}button.btn.warn:hover:not(:disabled){background:var(--warn);border-color:var(--warn);color:var(--card)}
+button.btn.danger{background:var(--bad);border-color:var(--bad);color:#fff}button.btn.danger:hover:not(:disabled){filter:brightness(1.12);border-color:var(--bad)}
 nav{display:flex;gap:4px;flex-wrap:wrap}nav button{background:none;border:0;color:var(--mut);padding:6px 12px;border-radius:6px;cursor:pointer;font:inherit}
+.sw{display:inline-flex;align-items:center;gap:8px;background:none;border:0;padding:0;cursor:pointer;color:var(--mut);font:inherit}.sw i{position:relative;width:38px;height:22px;border-radius:11px;background:var(--line);transition:background .2s}.sw i:after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.35);transition:transform .2s}.sw.on i{background:var(--ok)}.sw.on i:after{transform:translateX(16px)}.sw.on{color:var(--fg)}.sw:focus-visible i{outline:2px solid var(--acc);outline-offset:2px}
+.stp{width:26px;height:26px;border-radius:6px;border:0;background:var(--bad);color:#fff;font-size:12px;line-height:1;cursor:pointer;vertical-align:middle;margin-left:12px}.stp:hover{filter:brightness(1.15)}.rty{margin-left:12px;background:none;border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:2px 10px;cursor:pointer;font:inherit;vertical-align:middle}.rty:hover{background:var(--warn);color:var(--card)}
+.del{margin-left:12px;vertical-align:middle;background:none;border:1px solid var(--bad);color:var(--bad);border-radius:6px;padding:2px 10px;cursor:pointer;font:inherit}.del:hover{background:var(--bad);color:var(--card)}
 nav button.on{background:var(--chip);color:var(--fg);font-weight:600}.sp{flex:1}.mut{color:var(--mut)}
 main{padding:20px;max-width:1300px;margin:0 auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}.card .k{color:var(--mut);font-size:12px}.card .v{font-size:22px;font-weight:600}
@@ -720,12 +855,13 @@ h2{font-size:14px;margin:18px 0 8px}.bar{height:8px;background:var(--chip);borde
 .banner.warn{border-color:var(--warn);color:var(--warn);background:color-mix(in srgb,var(--warn) 10%,transparent)}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0}dt{color:var(--mut)}dd{margin:0;word-break:break-word}
 .tip{font-size:12px;color:var(--mut);margin-top:6px}input,select{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
-#drawer{position:fixed;top:0;right:0;width:min(640px,100%);height:100%;background:var(--card);border-left:1px solid var(--line);padding:18px;overflow:auto;transform:translateX(100%);transition:.15s;z-index:5}
+#drawer{position:fixed;top:0;right:0;width:min(var(--dw,640px),100%);height:100%;background:var(--card);border-left:1px solid var(--line);padding:18px;overflow:auto;transform:translateX(100%);transition:.15s;z-index:5}
+#grip{display:none;position:fixed;top:0;bottom:0;right:calc(min(var(--dw,640px),100%) - 4px);width:8px;cursor:col-resize;z-index:6;touch-action:none}#grip:hover,#grip.drag{background:var(--acc);opacity:.45}#drawer.open+#grip{display:block}body.dragging{user-select:none;cursor:col-resize}
 #drawer.open{transform:none;box-shadow:-8px 0 30px rgba(0,0,0,.2)}#drawer .x{float:right;position:sticky;top:0;z-index:2;cursor:pointer;background:var(--card);border:0;color:var(--mut);font-size:24px;line-height:1;padding:2px 8px}
 </style></head><body>
 <header><h1>talkdisk</h1><span class="role">__ROLE__</span><nav id="nav"></nav><span class="sp"></span>
 <span class="mut" id="stamp"></span><label class="mut"><input type="checkbox" id="auto" checked> auto-refresh</label></header>
-<main id="main"></main><aside id="drawer"></aside>
+<main id="main"></main><aside id="drawer"></aside><div id="grip" title="Drag to resize"></div>
 <script>
 const ROLE="__ROLE__",TOKEN="__TOKEN__";
 const TABS=[["overview","Overview"],["agents","Agents"],["jobs","Jobs"],["schedules","Schedules"]]
@@ -765,10 +901,10 @@ async agents(){const d=await api("agents"),A=d.agents;let h="";
  if(d.alive>1)h+=`<div class="banner">${d.alive} agents are alive on this shared folder. Only one should run: stop the extras${ROLE==="dev"?" below":" (on the prod machine: <code>python src/prod_agent.py agents</code>, then <code>stop-agent &lt;instance&gt;</code>)"}.</div>`;
  if(!d.alive)h+=`<div class="banner warn">No registered agent is alive. An agent from older code does not register: check the Overview heartbeat.</div>`;
  h+=`<div class="tip">Each agent process registers itself here every second. Old, stopped entries disappear after a day. ${ROLE==="dev"?"<b>Stop</b> lets the agent finish its running job and exit; <b>Force stop</b> kills the job too; on a stale or stopping agent it marks the entry force stopped.":"Stopping is done from DEV or the prod CLI."}</div>`;
- return h+table(["Instance","State","Host","PID","Version","Started","Heartbeat","Running"].concat(ROLE==="dev"?[""]:[]),A.map(a=>`<tr><td><code>${esc(a.instance)}</code></td><td>${a.forced?pill("force stopped","bad"):a.stopping?pill("stopping","warn"):a.alive?pill("alive","ok"):pill("stale","bad")}</td><td>${esc(a.host)}</td><td>${a.pid}</td><td>${esc(a.agent_version)}</td><td>${ago(a.started_at)}</td><td>${Math.round(a.age_sec)}s ago</td><td>${a.running?"#"+a.running.id+" "+esc(a.running.op):""}</td>`+(ROLE==="dev"?`<td>${a.forced||(!a.alive&&!a.stopping)?"":`${a.alive&&!a.stopping?`<button onclick="stopAgent('${esc(a.instance)}',false)">Stop</button> `:""}<button onclick="stopAgent('${esc(a.instance)}',true)">Force stop</button>`}</td>`:"")+`</tr>`),"No agent has registered yet.")},
+ return h+table(["Instance","State","Host","PID","Version","Started","Heartbeat","Running"].concat(ROLE==="dev"?[""]:[]),A.map(a=>`<tr><td><code>${esc(a.instance)}</code></td><td>${a.forced?pill("force stopped","bad"):a.stopping?pill("stopping","warn"):a.alive?pill("alive","ok"):pill("stale","bad")}</td><td>${esc(a.host)}</td><td>${a.pid}</td><td>${esc(a.agent_version)}</td><td>${ago(a.started_at)}</td><td>${Math.round(a.age_sec)}s ago</td><td>${a.running?"#"+a.running.id+" "+esc(a.running.op):""}</td>`+(ROLE==="dev"?`<td>${a.forced||(!a.alive&&!a.stopping)?"":`${a.alive&&!a.stopping?`<button onclick="stopAgent('${esc(a.instance)}',false)" class="btn warn">Stop</button> `:""}<button onclick="stopAgent('${esc(a.instance)}',true)" class="btn danger">&#9632; Force stop</button>`}</td>`:"")+`</tr>`),"No agent has registered yet.")},
 async jobs(){const j=await api("jobs");return `<div class="tip">Newest ${j.length} jobs in the shared folder. Click a row for the log and error. Result data is never shown here.</div>`+
  table(["ID","Op","State","Status","Queue","By","Created","Run","Rows","Note"],j.map(x=>`<tr class="click" onclick="job(${x.id})"><td>${x.id}</td><td>${esc(x.op)}</td><td>${pill(x.stopping&&x.state!=="finished"?"stopping":x.state)}</td><td>${x.status?pill(x.status):""}</td><td>${esc(x.queue)}</td><td>${esc(x.by)}</td><td title="${esc(x.created_at)}">${ago(x.created_at)}</td><td>${dur(x.duration_sec)}</td><td>${x.rows==null?"":x.rows+(x.truncated?" (cut)":"")}</td><td>${esc(x.note)}</td></tr>`))},
-async schedules(){const s=await api("schedules");return table(["ID","Op","Cron","Status","Next run","Last run","Runs","Last runs","Note"].concat(ROLE==="dev"?[""]:[]),s.map(x=>`<tr><td>${x.id}</td><td>${esc(x.op)}</td><td><code>${esc(x.cron)}</code> ${esc(x.tz)}<div class="mut">until ${esc(x.until)}</div></td><td>${pill(x.paused?"paused":x.status)}${x.paused_reason?`<div class="mut">${esc(x.paused_reason)}</div>`:""}${x.last_error?`<div class="bad">${esc(JSON.stringify(x.last_error))}</div>`:""}</td><td>${x.next_run?esc(x.next_run):""}</td><td>${ago(x.last_run_at)} ${x.last_status?pill(x.last_status):""}</td><td>${x.run_count==null?"":x.run_count}</td><td>${x.runs.map(r=>pill(r.status)).join(" ")}</td><td>${esc(x.note)}</td>${ROLE==="dev"?`<td><button onclick="pauseSched(${x.id},${!x.paused})">${x.paused?"Enable":"Pause"}</button></td>`:""}</tr>`),"No schedules.")},
+async schedules(){const s=await api("schedules");return table(["ID","Op","Cron","Status","Next run","Last run","Runs","Last runs","Note","Enabled"],s.map(x=>`<tr class="click" onclick="if(!event.target.closest('button'))sched(${x.id})"><td>${x.id}</td><td>${esc(x.op)}</td><td><code>${esc(x.cron)}</code> ${esc(x.tz)}<div class="mut">until ${esc(x.until)}</div></td><td>${pill(x.paused?"paused":x.status)}${x.paused_reason?`<div class="mut">${esc(x.paused_reason)}</div>`:""}${x.last_error?`<div class="bad">${esc(JSON.stringify(x.last_error))}</div>`:""}</td><td>${x.next_run?esc(x.next_run):""}</td><td>${ago(x.last_run_at)} ${x.last_status?pill(x.last_status):""}</td><td>${x.run_count==null?"":x.run_count}</td><td>${x.runs.map(r=>pill(r.status)).join(" ")}</td><td>${esc(x.note)}</td><td style="white-space:nowrap"><button class="sw${x.paused?"":" on"}" role="switch" aria-checked="${!x.paused}" title="${x.paused?"Paused: click to enable":"Enabled: click to pause"}" onclick="pauseSched(${x.id},${!x.paused})"><i></i>${x.paused?"Off":"On"}</button> ${x.running?`<button class="stp" title="Force stop the run in progress" onclick="stopSched(${x.id})">&#9632;</button>`:(x.runs.length&&x.runs[0].status!=="ok"&&!x.paused&&x.status==="active"?`<button class="rty" title="Run again now (last run: ${esc(x.runs[0].status)})" onclick="retrySched(${x.id})">&#8635; Retry</button>`:"")} <button class="del" title="Delete this schedule" onclick="delSched(${x.id})">Delete</button></td></tr>`),"No schedules.")},
 async stats(){const s=await api("stats");const ops=Object.entries(s.operations);
  const mx=Math.max(1,...ops.map(([,o])=>o.run_sec.p95||0));
  return `<h2>Operations (all recorded jobs)</h2>`+table(["Op","Count","Success","Queue p50","Approval p50","Run p50","Run p95","Rows p50","Max result","Cut"],ops.map(([k,o])=>`<tr><td>${esc(k)}</td><td>${o.count}</td><td class="${o.success_rate==null?"":o.success_rate<.9?"bad":"ok"}">${o.success_rate==null?"":(o.success_rate*100).toFixed(0)+"%"}</td><td>${dur(o.queue_wait_sec.p50)}</td><td>${dur(o.approval_wait_sec.p50)}</td><td>${dur(o.run_sec.p50)}</td><td><div class="bar"><i style="width:${((o.run_sec.p95||0)/mx*100).toFixed(0)}%"></i></div>${dur(o.run_sec.p95)}</td><td>${o.rows_p50==null?"":o.rows_p50}</td><td>${kb(o.result_bytes_max)}</td><td>${o.truncated||""}</td></tr>`),"No data yet (the MCP server syncs results into jobs.db).")+
@@ -799,6 +935,22 @@ async function job(id){const d=$("#drawer");d.className="open";d.innerHTML="Load
  try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+(ROLE==="prod"&&j.state==="awaiting_approval"?`<p><button onclick="decide('job-${j.id}',true)">Approve</button> <button onclick="decide('job-${j.id}',false)">Reject</button></p>`:"")+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
   `<h2>Arguments</h2><pre>${esc(JSON.stringify(j.args,null,2))}</pre>`+(j.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(j.error,null,2))}</pre>`:"")+`<h2>Log</h2><pre id="joblog">${esc((j.log||[]).join("\n")||"(empty)")}</pre>`;const jl=$("#joblog");if(jl)jl.scrollTop=jl.scrollHeight}
  catch(e){d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><p class="bad">${esc(e.message)}</p>`}}
+const XBTN=`<button class="x" onclick="$('#drawer').className=''">×</button>`;
+async function sched(id){const d=$("#drawer");d.className="open";d.innerHTML="Loading...";
+ try{const x=await api("schedule?id="+id);
+  d.innerHTML=XBTN+`<h2 style="margin-top:0">Schedule ${x.id} ${pill(x.paused?"paused":x.status)}</h2>`+dl({op:x.op,timeout:x.timeout?x.timeout+" s per run, then killed (status timeout)":"",cron:x.cron+" "+(x.tz||""),until:x.until,note:x.note,next_run:x.next_run,last_run_at:x.last_run_at,runs:x.run_count,paused_reason:x.paused_reason})
+   +`<h2>Input (arguments of every run)</h2><pre>${esc(JSON.stringify(x.args,null,2))}</pre>`
+   +`<h2>Runs (latest ${x.runs.length} of ${x.runs_total})</h2><div class="tip">Click a run for its log and result details. Result data is never shown here.</div>`
+   +table(["Run (minute)","Status","Duration","Rows"],x.runs.map(r=>`<tr class="click" onclick="schedRun(${x.id},'${esc(r.run)}')"><td><code>${esc(r.run)}</code></td><td>${pill(r.status)}</td><td>${dur(r.duration_sec)}</td><td>${r.rows==null?"":r.rows}</td></tr>`),"No runs yet.")}
+ catch(e){d.innerHTML=XBTN+`<p class="bad">${esc(e.message)}</p>`}}
+async function schedRun(id,run){const d=$("#drawer");d.innerHTML="Loading...";
+ try{const x=await api("schedule?id="+id+"&run="+encodeURIComponent(run));
+  d.innerHTML=XBTN+`<p><a href="#" onclick="sched(${id});return false">&larr; schedule ${id}</a></p><h2 style="margin-top:0">Run ${esc(x.run)} ${pill(x.status)}</h2>`
+   +dl({schedule:x.schedule,op:x.op,finish_code:x.finish_code,rows:x.rows,truncated:x.truncated})
+   +(x.result_meta?`<h2>Result (metadata only)</h2>`+dl(x.result_meta):"")
+   +(x.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(x.error,null,2))}</pre>`:"")
+   +`<h2>Log</h2><pre id="joblog">${esc((x.log||[]).join("\n")||"(empty)")}</pre>`;const jl=$("#joblog");if(jl)jl.scrollTop=jl.scrollHeight}
+ catch(e){d.innerHTML=XBTN+`<p class="bad">${esc(e.message)}</p>`}}
 async function stopAgent(inst,now){
  if(!confirm("Stop prod agent "+inst+(now?" NOW (its running job is killed; a stale entry is marked force stopped)":" (it finishes its running job first)")+"?"))return;
  try{const r=await fetch("/api/stop_agent",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({instance:inst,now:now})});
@@ -806,6 +958,17 @@ async function stopAgent(inst,now){
  catch(e){alert(e.message)}}
 async function pauseSched(id,paused){
  try{const r=await fetch("/api/schedule_pause",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id,paused:paused})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
+ catch(e){alert(e.message)}}
+async function sigSched(id,what){
+ try{const r=await fetch("/api/schedule_"+what,{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
+ catch(e){alert(e.message)}}
+function stopSched(id){if(confirm("Force stop the run in progress of schedule "+id+"? Its process tree is killed and the run ends as cancelled."))sigSched(id,"stop")}
+function retrySched(id){sigSched(id,"retry")}
+async function delSched(id){
+ if(!confirm("Delete schedule "+id+"? It stops running and cannot be restored."))return;
+ try{const r=await fetch("/api/schedule_delete",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
  catch(e){alert(e.message)}}
 async function decide(key,ok){
@@ -824,7 +987,13 @@ async function pushProd(){const f=$("#dforce").checked;
 async function render(){if(tab==="deploy"&&$("#dgo")&&$("#dgo").disabled)return;try{$("#main").innerHTML=await V[tab]();if(tab==="log"){const p=$("#agentlog");if(p)p.scrollTop=p.scrollHeight}$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){if(e instanceof TypeError&&$("#main").children.length){$("#stamp").textContent="connection lost, retrying... (showing data from "+$("#stamp").textContent.replace("updated ","")+")"}else $("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
 function nav(){$("#nav").innerHTML=TABS.map(t=>`<button class="${t[0]===tab?"on":""}" onclick="go('${t[0]}')">${t[1]}</button>`).join("")}
 function go(t){tab=t;location.hash=t;nav();render()}
-document.addEventListener('mousedown',e=>{const d=$('#drawer');if(d.classList.contains('open')&&!d.contains(e.target))d.className=''});document.addEventListener('keydown',e=>{if(e.key==='Escape')$('#drawer').className=''});
+document.addEventListener('mousedown',e=>{const d=$('#drawer');if(d.classList.contains('open')&&!d.contains(e.target)&&e.target.id!=='grip')d.className=''});
+(function(){const R=document.documentElement,g=$('#grip');let w=0;try{w=+localStorage.getItem('drawerW')||0}catch(e){}
+ const set=v=>{w=Math.max(320,Math.min(v,innerWidth-40));R.style.setProperty('--dw',w+'px')};if(w)set(w);
+ g.addEventListener('pointerdown',e=>{e.preventDefault();g.setPointerCapture(e.pointerId);g.classList.add('drag');document.body.classList.add('dragging')});
+ g.addEventListener('pointermove',e=>{if(g.classList.contains('drag'))set(innerWidth-e.clientX)});
+ const end=()=>{if(!g.classList.contains('drag'))return;g.classList.remove('drag');document.body.classList.remove('dragging');try{localStorage.setItem('drawerW',w)}catch(e){}};
+ g.addEventListener('pointerup',end);g.addEventListener('pointercancel',end)})();document.addEventListener('keydown',e=>{if(e.key==='Escape')$('#drawer').className=''});
 nav();render();setInterval(()=>{if($("#auto").checked&&!$("#drawer").classList.contains("open")&&tab!=="deploy")render()},5000);
 </script></body></html>
 """

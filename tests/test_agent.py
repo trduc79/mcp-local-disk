@@ -412,3 +412,87 @@ def test_schedule_until_timestamp_and_validation(env):
         dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)}, until="nonsense")
     with pytest.raises(ValueError):
         dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)}, max_runs=-1)
+
+
+def test_next_run_is_set_for_a_new_schedule_and_again_after_resume(env, monkeypatch):
+    agent = make_agent(env)
+    clock = Clock(datetime(2026, 12, 3, 10, 0, 5))
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    agent.process_schedules()                                  # registered, no run yet
+    assert _sched(env, sid)["next_run"].startswith("2026-12-03T10:01")
+    dc.schedule_disable(env.root, sid)
+    clock.now = datetime(2026, 12, 3, 10, 1, 1)
+    agent.process_schedules()
+    assert _sched(env, sid).get("next_run") is None            # paused: nothing is coming
+    dc.schedule_enable(env.root, sid)
+    clock.now = datetime(2026, 12, 3, 10, 1, 30)
+    agent.process_schedules()
+    assert _sched(env, sid)["next_run"] is not None            # resumed: shown at once, not after the next run
+
+
+def test_scheduled_run_is_killed_at_its_timeout_and_ends_as_timeout(env, tmp_path, monkeypatch):
+    import textwrap, time
+    fake = tmp_path / "agent_dir"
+    fake.mkdir()
+    (fake / "talkdisk_ops.py").write_text("import time\ntime.sleep(60)\n")      # an operation that hangs
+    monkeypatch.setattr(pa, "AGENT_DIR", str(fake))
+    agent = make_agent(env)
+    clock = Clock(datetime(2026, 12, 3, 10, 0, 5))
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)}, timeout=2)
+    main = tc.id_file(tc.schedules_dir(env.root), sid, tc.MAIN_FILE)
+    m = tc.read_json(main)
+    m["timeout"] = 2                              # schedule_add keeps a floor; the agent honours whatever is on disk
+    tc.write_json_atomic(main, m)
+    agent.process_schedules()
+    clock.now = datetime(2026, 12, 3, 10, 1, 1)
+    t0 = time.time()
+    agent.process_schedules()
+    r = runs(env, sid)
+    assert time.time() - t0 < 20 and len(r) == 1 and r[0]["status"] == "timeout"
+    assert _state(env, sid)["last_status"] == "timeout"
+    assert _sched(env, sid)["next_run"] is not None   # a killed run does not stop the schedule
+
+
+def test_dashboard_retry_runs_a_failed_schedule_once_now(env, monkeypatch):
+    import talkdisk_web as tw
+    agent = make_agent(env)
+    start = datetime(2026, 12, 3, 10, 0, 5)
+    clock = Clock(start)
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "0 * * * *", "file.wait",
+                          {"path": str(env.files / "never.csv"), "timeout_sec": 1, "poll_sec": 1})
+    agent.process_schedules()
+    with pytest.raises(tw.ScheduleConflict):                       # nothing has run yet: nothing to retry
+        tw.schedule_signal(env.root, sid, False, "dev")
+    clock.now = datetime(2026, 12, 3, 11, 0, 1)
+    agent.process_schedules()                                      # the hourly run: file never arrives -> not ok
+    assert len(runs(env, sid)) == 1 and runs(env, sid)[0]["status"] != "ok"
+    tw.schedule_signal(env.root, sid, False, "prod")               # either dashboard writes the same marker
+    clock.now = datetime(2026, 12, 3, 11, 5, 7)
+    agent.process_schedules()
+    assert len(runs(env, sid)) == 2
+    assert not os.path.exists(tc.id_file(tc.schedules_dir(env.root), sid, tc.RETRY_FILE))   # consumed
+    agent.process_schedules()
+    assert len(runs(env, sid)) == 2                                # and it does not repeat
+    dc.schedule_disable(env.root, sid)
+    with pytest.raises(tw.ScheduleConflict):
+        tw.schedule_signal(env.root, sid, False, "dev")
+
+
+def test_dashboard_force_stop_only_for_a_running_schedule_run(env, monkeypatch):
+    import talkdisk_web as tw
+    agent = make_agent(env)
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    with pytest.raises(tw.ScheduleConflict):                       # idle: no stop button, and the API refuses too
+        tw.schedule_signal(env.root, sid, True, "dev")
+    ctl = pa.RunControl()
+    agent._runs[sid] = ctl
+    agent.current = {"id": sid, "op": "file.exists", "since": tc.utcnow_iso(), "schedule": True}
+    agent.register()
+    assert [s for s in tw.list_schedules(env.root) if s["id"] == sid][0]["running"] is True
+    tw.schedule_signal(env.root, sid, True, "prod")
+    agent.enforce_stop_files()
+    assert ctl.event.is_set() and "dashboard" in ctl.reason
+    assert not os.path.exists(tc.id_file(tc.schedules_dir(env.root), sid, tc.STOP_FILE))   # never hits a later run

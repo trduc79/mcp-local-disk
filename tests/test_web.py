@@ -118,6 +118,25 @@ def test_schedules_and_prod_requests(env, serve):
     assert get(base + "/api/prod_requests")[0] == 200 and get(base + "/api/agent_log")[0] == 200
 
 
+def test_schedule_detail_runs_and_run_log_without_result_data(env, serve):
+    import os
+    sid = dc.schedule_add(env.root, "* * * * *", "file.list", {"path": str(env.files)}, note="n")
+    run = os.path.join(tc.id_dir(tc.schedules_dir(env.root), sid), "runs", "20261203T2152")
+    os.makedirs(run)
+    tc.write_json_atomic(os.path.join(run, tc.RESULT_FILE), {"status": "ok", "duration_sec": 1.5, "data": {"secret": "X"}})
+    tc.log_line(run, "hello from the run")
+    tc.write_finished(run, 0)
+    base = serve("dev")
+    d = json.loads(get(base + "/api/schedule?id=%d" % sid)[1])
+    assert d["args"]["path"] == str(env.files) and d["runs_total"] == 1 and d["runs"][0]["run"] == "20261203T2152"
+    code, body = get(base + "/api/schedule?id=%d&run=20261203T2152" % sid)
+    r = json.loads(body)
+    assert code == 200 and r["status"] == "ok" and any("hello from the run" in x for x in r["log"])
+    assert "secret" not in body
+    assert get(base + "/api/schedule?id=%d&run=..%%2F.." % sid)[0] == 404
+    assert get(base + "/api/schedule?id=999")[0] == 404
+
+
 # ---- the one write: DEV "Deploy" tab queues a signed agent.update
 
 def post(url, body=None, headers=None):
@@ -199,3 +218,15 @@ def test_stale_snapshot_is_ignored(env):
     tw.write_snapshot(env.root)
     assert tw.read_snapshot() is not None
     assert tw.read_snapshot(max_age=-1) is None
+
+
+def test_schedule_stop_and_retry_endpoints_on_both_dashboards(env, serve):
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    for role in ("dev", "prod"):
+        base = serve(role)
+        tok = _token(base)
+        h = {"X-Talkdisk-Token": tok}
+        assert post(base + "/api/schedule_stop", {"id": sid}, h)[0] == 409      # nothing running
+        assert post(base + "/api/schedule_retry", {"id": sid}, h)[0] == 409     # nothing failed
+        assert post(base + "/api/schedule_stop", {"id": sid})[0] == 403         # token required
+        assert post(base + "/api/schedule_stop", {"id": 9999}, h)[0] == 400

@@ -201,6 +201,7 @@ TOOLS = [
          "count_succeeded_only": {"type": "boolean", "description": "only successful runs count toward max_runs"},
          "until": {"type": "string", "description": "ISO stop timestamp (no offset = UTC); replaces days"},
          "tz": {"type": "string", "enum": ["local", "utc"], "description": "default local (prod clock)"},
+         "timeout_sec": {"type": "integer", "minimum": 1, "description": "kill each run after this many seconds; the run then ends with status timeout (default 600)"},
          "note": _NOTE}, "required": ["cron", "op", "args"]}},
     {"name": "prod_schedule_list", "description": "List schedules with status, next run, last result.",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -340,7 +341,7 @@ def call_tool(name, args):
     if name == "prod_schedule_add":
         sid = dc.schedule_add(root, args["cron"], args["op"], args.get("args") or {},
                               args.get("days", 7), args.get("tz", "local"),
-                              note=args.get("note") or "mcp:schedule",
+                              timeout=int(args.get("timeout_sec") or 600), note=args.get("note") or "mcp:schedule",
                               max_runs=args.get("max_runs", 0),
                               count_succeeded_only=bool(args.get("count_succeeded_only")),
                               until=args.get("until"))
