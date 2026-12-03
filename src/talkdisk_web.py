@@ -9,8 +9,8 @@ Design rules:
   * READ-ONLY, with ONE exception: the DEV dashboard has a "Deploy" tab that queues a signed `agent.update`
     (same as scripts/update_prod.sh). Prod still verifies the signature, so the web port is not a way around a
     gate. The POST needs the per-run page token, a same-origin Origin and an allowed Host. Stop-agent on DEV and
-    approve / reject on PROD (the "Approvals" tab, same decision file as the CLI) are the other writes; promote
-    and schedule changes stay in the CLI / MCP tools.
+    approve / reject on PROD (the "Approvals" tab, same decision file as the CLI) are the other writes, plus job
+    stop and the Schedules tab actions (on / off, delete, stop, retry) on both; promote stays in the CLI / MCP tools.
   * Binds to 127.0.0.1 only and rejects other Host headers (DNS rebinding). --bind-all exists but is not advised.
   * Result DATA is never served: only status, timings and sizes. Job text coming from the share (arguments,
     logs) is rendered as text, never as HTML.
@@ -371,6 +371,16 @@ def read_snapshot(max_age=SNAPSHOT_MAX_AGE):
         return None
     snap["age_sec"] = age
     return snap
+
+
+def refresh_snapshot_schedules(root):
+    """After a schedule change from the PROD dashboard: re-read the schedules into the local snapshot now, so the
+    tab shows the change at once instead of up to one snapshot interval later (DEV reads the share live)."""
+    path = os.path.join(local_dir(), SNAPSHOT_FILE)
+    snap = _read_json(path)
+    if snap:
+        snap["schedules"] = list_schedules(root)
+        tc.write_json_atomic(path, snap)
 
 
 def snapshot_loop(root, interval=5.0):
@@ -764,6 +774,7 @@ def _do_post(self):
         try:   # writes only the schedule's pause switch (control file), same as `dev_client schedule disable/enable`
             sid = int(body.get("id"))
             schedule_set_paused(s.root, sid, bool(body.get("paused")), s.role)
+            refresh_snapshot_schedules(s.root)
             return self._json({"ok": True, "id": sid, "paused": bool(body.get("paused"))})
         except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
@@ -784,10 +795,11 @@ def _do_post(self):
     if url.path in ("/api/schedule_stop", "/api/schedule_retry"):
         try:
             if url.path == "/api/schedule_stop" and body.get("force"):
-                return self._json(dict(ok=True, **schedule_force_stop(s.root, int(body.get("id")),
-                                                                      str(body.get("run") or ""), s.role)))
-            return self._json(dict(ok=True, **schedule_signal(s.root, int(body.get("id")),
-                                                              url.path == "/api/schedule_stop", s.role)))
+                out = schedule_force_stop(s.root, int(body.get("id")), str(body.get("run") or ""), s.role)
+            else:
+                out = schedule_signal(s.root, int(body.get("id")), url.path == "/api/schedule_stop", s.role)
+            refresh_snapshot_schedules(s.root)
+            return self._json(dict(ok=True, **out))
         except ScheduleConflict as exc:
             return self._json({"error": str(exc)}, 409)
         except (ValueError, TypeError) as exc:
@@ -799,6 +811,7 @@ def _do_post(self):
             sid = int(body.get("id"))
             if not schedule_remove(s.root, sid):
                 return self._json({"error": "schedule %s not found" % sid}, 404)
+            refresh_snapshot_schedules(s.root)
             return self._json({"ok": True, "id": sid})
         except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
