@@ -129,7 +129,7 @@ def check_agent_layout(root):
     """Refuse to queue jobs for a live prod agent that uses another folder layout: it would never see them."""
     try:
         ts, host, layout = _read_heartbeat(root)
-        alive = (datetime.now(timezone.utc) - tc.parse_iso(ts)).total_seconds() < 60
+        alive = (datetime.now(timezone.utc) - tc.parse_iso(ts)).total_seconds() < tc.AGENT_FRESH_SEC
     except (FileNotFoundError, ValueError):
         return
     if alive and layout != tc.LAYOUT_VERSION:
@@ -228,7 +228,7 @@ def stop_task(root, task_id, reason="", timeout=15.0):
 
 
 def list_agents(root):
-    """Every prod agent process that registered in agents/ (alive = heartbeat under 30 s). More than one alive
+    """Every prod agent process that registered in agents/ (alive = heartbeat under 60 s). More than one alive
     agent on one shared folder is a mistake: stop the extras with stop_agent."""
     return tc.list_agents(root)
 
@@ -254,7 +254,7 @@ def agent_status(root):
     try:
         ts, host, layout = _read_heartbeat(root)
         age = (datetime.now(timezone.utc) - tc.parse_iso(ts)).total_seconds()
-        info.update(agent_host=host, heartbeat=ts, heartbeat_age_sec=round(age, 1), agent_alive=age < 30,
+        info.update(agent_host=host, heartbeat=ts, heartbeat_age_sec=round(age, 1), agent_alive=age < tc.AGENT_FRESH_SEC,
                     layout=layout)
         if layout != tc.LAYOUT_VERSION:
             info["layout_mismatch"] = "agent uses layout %s, DEV expects %s: update PROD" % (layout, tc.LAYOUT_VERSION)

@@ -115,7 +115,7 @@ def channel_dirs(root):
 
 
 AGENTS = "agents"
-AGENT_FRESH_SEC = 30     # a registry entry older than this belongs to an agent that is gone or stuck
+AGENT_FRESH_SEC = 60     # a registry entry older than this belongs to an agent that is gone or stuck
 AGENT_FORGET_SEC = 86400  # ... and one older than this is deleted by whoever lists the agents
 
 
