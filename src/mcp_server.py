@@ -191,11 +191,15 @@ TOOLS = [
     {"name": "prod_schedule_add",
      "description": "Schedule a catalog operation on prod with a 5-field cron expression "
                     "(minute hour day-of-month month day-of-week), e.g. '*/15 * * * *'. Runs until `days` "
-                    "(default 7; prod caps at 30). op is e.g. sql.select, file.wait, blob.show, "
+                    "(default 7; prod caps at 30), or until the ISO timestamp `until` (replaces `days`). `max_runs` stops it after that many runs "
+                    "(default 0 = no limit); with count_succeeded_only=true only successful runs count. op is e.g. sql.select, file.wait, blob.show, "
                     "powershell.run (needs one approval on prod). args are the op's arguments.",
      "inputSchema": {"type": "object", "properties": {
          "cron": {"type": "string"}, "op": {"type": "string", "enum": sorted(talkdisk_ops.OPS)},
          "args": {"type": "object"}, "days": {"type": "number"},
+         "max_runs": {"type": "integer", "minimum": 0, "description": "stop after this many runs; 0 = no limit"},
+         "count_succeeded_only": {"type": "boolean", "description": "only successful runs count toward max_runs"},
+         "until": {"type": "string", "description": "ISO stop timestamp (no offset = UTC); replaces days"},
          "tz": {"type": "string", "enum": ["local", "utc"], "description": "default local (prod clock)"},
          "note": _NOTE}, "required": ["cron", "op", "args"]}},
     {"name": "prod_schedule_list", "description": "List schedules with status, next run, last result.",
@@ -336,7 +340,10 @@ def call_tool(name, args):
     if name == "prod_schedule_add":
         sid = dc.schedule_add(root, args["cron"], args["op"], args.get("args") or {},
                               args.get("days", 7), args.get("tz", "local"),
-                              note=args.get("note") or "mcp:schedule")
+                              note=args.get("note") or "mcp:schedule",
+                              max_runs=args.get("max_runs", 0),
+                              count_succeeded_only=bool(args.get("count_succeeded_only")),
+                              until=args.get("until"))
         out = {"id": sid, "state": "registered; prod agent picks it up within seconds"}
         if talkdisk_ops.needs_approval(args["op"]):
             out["hint"] = "needs approval on prod: python src/prod_agent.py approve %d" % sid

@@ -74,7 +74,8 @@ uv run python src/dev_client.py schedule remove 43
 
 - **Expressions:** only standard 5-field cron (`minute hour day-of-month month day-of-week`). Ranges, steps, lists and names work; `@daily`, seconds fields, `L`, `W` and `?` are rejected.
 - **Clock:** prod local time by default, or `--tz utc`.
-- **End date required:** every schedule has an end date (`--days`, default 7). The agent rejects any schedule longer than `--max-schedule-days` (default 30).
+- **End date required:** every schedule has an end date (`--days`, default 7, or `--until <ISO timestamp>`, which replaces `--days`; no offset = UTC). The agent rejects any schedule longer than `--max-schedule-days` (default 30).
+- **Run limit:** `--max-runs N` stops the schedule (status `completed`) after N runs; default 0 = no limit. With `--count-succeeded-only`, only runs with status `ok` count. The flag has no effect when `--max-runs` is 0. The end date still applies. Via MCP: `max_runs`, `count_succeeded_only`, `until`.
 - **No catch-up:** minutes missed while the agent was down or busy are skipped. A schedule never fires twice in one minute, and never in the minute it was registered.
 - **One agent:** run only **one** agent per shared folder.
 

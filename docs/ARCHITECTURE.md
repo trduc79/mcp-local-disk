@@ -191,8 +191,9 @@ Tests cover 15 allowed and 37 blocked queries, including bypass attempts.
 
 ## 9. Cron schedules
 
-- **Definition.** DEV writes `schedules/<id>/main.json` (`{op, args, …}`, what to run; editing it needs re-approval) and then `schedules/<id>/schedule.json` (`{cron, tz, until}`, when to run; written last = the commit). The ID comes from the same sequence as jobs.
+- **Definition.** DEV writes `schedules/<id>/main.json` (`{op, args, …}`, what to run; editing it needs re-approval) and then `schedules/<id>/schedule.json` (`{cron, tz, until, max_runs, count_succeeded_only}`, when to run; written last = the commit). The ID comes from the same sequence as jobs.
 - **Syntax.** Only **5-field cron** is accepted (`talkdisk_cron`): `*`, values, ranges, steps, lists, month and day names, Sunday as 0 or 7, and Vixie-style day-of-month **or** day-of-week matching. `@macros`, seconds fields, `L`, `W`, `#`, `?` and expressions that never fire (such as Feb 30) are rejected on both sides.
+- **Run limit.** `max_runs` > 0 ends the schedule (state `completed`) once that many runs have finished; with `count_succeeded_only` only `ok` runs count (`succeeded_count` in the state). 0 = no limit.
 - **End date.** Every schedule has an `until`. The agent rejects schedules that last longer than `--max-schedule-days` (30).
 - **Each poll, the agent:**
   - validates each schedule (re-checked whenever the file's mtime changes),

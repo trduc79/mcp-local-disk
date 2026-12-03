@@ -904,6 +904,11 @@ class Agent:
             created, until = tc.parse_iso(sched["created_at"]), tc.parse_iso(sched["until"])
         except (KeyError, ValueError, TypeError):
             return None, "created_at and until (ISO dates) are required"
+        try:
+            if int(sched.get("max_runs", 0)) < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return None, "max_runs must be 0 or a positive integer"
         if until - created > timedelta(days=self.max_days):
             return None, "until is more than %d days after created_at (agent limit)" % self.max_days
         return cron, None
@@ -1027,6 +1032,8 @@ class Agent:
                 self._sched_write(sid, state)
                 log(self.root, "SCHED EXPIRED id=%s" % sid)
             return
+        if state.get("status") == "completed":
+            return
         pause = self._sched_pause(sid)
         if pause is not None:
             if state.get("status") != "disabled" or state.get("disabled_until") != pause["until"]:
@@ -1078,8 +1085,17 @@ class Agent:
                 res["approval"] = approval
             write_outputs(run_dir, res)
             state.update(run_count=state.get("run_count", 0) + 1, last_status=res["status"],
-                         last_run_at=res["finished_at"])
+                         last_run_at=res["finished_at"],
+                         succeeded_count=state.get("succeeded_count", 0) + (res["status"] == "ok"))
             log(self.root, "SCHED DONE id=%s minute=%s status=%s" % (sid, minute, res["status"]))
+            max_runs = int(sched.get("max_runs", 0))
+            counted = state["succeeded_count"] if sched.get("count_succeeded_only") else state["run_count"]
+            if max_runs > 0 and counted >= max_runs:
+                state.update(status="completed", next_run=None)
+                self._sched_write(sid, state)
+                log(self.root, "SCHED COMPLETED id=%s after %d %srun(s)" % (
+                    sid, counted, "successful " if sched.get("count_succeeded_only") else ""))
+                return
         state["next_run"] = cron.next_after(self._now(tz)).strftime("%Y-%m-%dT%H:%M") + (
             "Z" if tz == "utc" else " (prod local)")
         self._sched_write(sid, state)

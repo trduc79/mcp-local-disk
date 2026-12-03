@@ -356,3 +356,59 @@ def test_disable_validation_and_remove_cleans_switch(env):
     dc.schedule_disable(env.root, sid)
     assert dc.schedule_remove(env.root, sid)
     assert not os.path.exists(tc.id_file(tc.schedules_dir(env.root), sid, tc.CONTROL_FILE))
+
+
+def _state(env, sid):
+    return [s for s in dc.schedule_list(env.root) if s["id"] == sid][0]
+
+
+def _tick_minutes(agent, clock, start, n):
+    for i in range(1, n + 1):
+        clock.now = start + timedelta(minutes=i, seconds=1)
+        agent.process_schedules()
+
+
+def test_schedule_max_runs_completes(env, monkeypatch):
+    (env.files / "a.csv").write_text("x")
+    agent = make_agent(env)
+    start = datetime(2026, 12, 3, 10, 0, 5)
+    clock = Clock(start)
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files / "*.csv")}, max_runs=2)
+    agent.process_schedules()
+    _tick_minutes(agent, clock, start, 5)
+    st = _state(env, sid)
+    assert len(runs(env, sid)) == 2 and st["status"] == "completed" and st["max_runs"] == 2
+    assert st["next_run"] is None
+
+
+def test_schedule_count_succeeded_only(env, monkeypatch):
+    agent = make_agent(env)
+    start = datetime(2026, 12, 3, 10, 0, 5)
+    clock = Clock(start)
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    target = env.files / "ready.csv"
+    sid = dc.schedule_add(env.root, "* * * * *", "file.wait",
+                          {"path": str(target), "timeout_sec": 1, "poll_sec": 1},
+                          max_runs=1, count_succeeded_only=True)
+    agent.process_schedules()
+    _tick_minutes(agent, clock, start, 2)          # file missing: runs end not_met, so they do not count
+    st = _state(env, sid)
+    assert st["status"] == "active" and st["run_count"] == 2 and st["succeeded_count"] == 0
+    target.write_text("x")
+    _tick_minutes(agent, clock, start + timedelta(minutes=2), 2)
+    st = _state(env, sid)
+    assert st["status"] == "completed" and st["succeeded_count"] == 1 and st["run_count"] == 3
+
+
+def test_schedule_until_timestamp_and_validation(env):
+    stop = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(microsecond=0)
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)}, until=stop.isoformat())
+    assert _state(env, sid)["until"] == stop.isoformat(timespec="seconds")
+    import pytest
+    with pytest.raises(ValueError):
+        dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)}, until="2020-01-01T00:00:00")
+    with pytest.raises(ValueError):
+        dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)}, until="nonsense")
+    with pytest.raises(ValueError):
+        dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)}, max_runs=-1)

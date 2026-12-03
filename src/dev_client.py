@@ -310,12 +310,33 @@ def agent_status(root):
 
 # ------------------------------------------------------------------ schedules
 
-def schedule_add(root, cron, op, args=None, days=7, tz="local", timeout=600, note="", db=None):
+def _parse_stop_time(value):
+    """ISO timestamp -> aware UTC datetime. A timestamp without an offset is taken as UTC."""
+    try:
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("until must be an ISO timestamp, e.g. 2026-12-03T18:30:00+00:00 (got %r)" % (value,))
+    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).astimezone(timezone.utc)
+
+
+def schedule_add(root, cron, op, args=None, days=7, tz="local", timeout=600, note="", db=None,
+                 max_runs=0, count_succeeded_only=False, until=None):
+    """max_runs: 0 = run until the end date; N > 0 = stop after N runs (N successful runs when
+    count_succeeded_only). until: ISO stop timestamp; replaces `days` when given."""
     expr = talkdisk_cron.validate(cron)
+    max_runs = int(max_runs or 0)
+    if max_runs < 0:
+        raise ValueError("max_runs must be 0 (no limit) or a positive number")
     if tz not in ("local", "utc"):
         raise ValueError("tz must be 'local' (prod machine time) or 'utc'")
-    if not 0 < float(days) <= 366:
-        raise ValueError("days must be between 0 and 366 (prod agent default limit is 30)")
+    if until is None or until == "":
+        if not 0 < float(days) <= 366:
+            raise ValueError("days must be between 0 and 366 (prod agent default limit is 30)")
+        until_dt = None
+    else:
+        until_dt = _parse_stop_time(until)
+        if until_dt <= datetime.now(timezone.utc):
+            raise ValueError("until is in the past")
     if talkdisk_ops.is_one_off(op):
         raise ValueError("%s is one-off only and cannot be scheduled" % op)
     args = _validate_dev(op, args or {})
@@ -327,10 +348,12 @@ def schedule_add(root, cron, op, args=None, days=7, tz="local", timeout=600, not
                          extra=talkdisk_metrics.submission_columns("schedule", op, args, timeout, cron=expr))
     sched = {"id": sid, "op": op, "args": args, "cron": expr, "tz": tz, "timeout": timeout,
              "note": note, "submitted_by": user, "created_at": created,
-             "until": (now + timedelta(days=float(days))).isoformat(timespec="seconds")}
+             "until": (until_dt or now + timedelta(days=float(days))).isoformat(timespec="seconds"),
+             "max_runs": max_runs, "count_succeeded_only": bool(count_succeeded_only) and max_runs > 0}
     os.makedirs(tc.id_dir(tc.schedules_dir(root), sid), exist_ok=True)
     main = {k: sched[k] for k in ("id", "op", "args", "timeout", "note", "submitted_by", "created_at")}
-    when = {k: sched[k] for k in ("id", "cron", "tz", "created_at", "until")}
+    when = {k: sched[k] for k in ("id", "cron", "tz", "created_at", "until", "max_runs",
+                                           "count_succeeded_only")}
     tc.write_json_atomic(tc.id_file(tc.schedules_dir(root), sid, tc.MAIN_FILE), main)
     tc.write_json_atomic(tc.id_file(tc.schedules_dir(root), sid, tc.SCHEDULE_FILE), when)  # last = the commit
     return sid
@@ -444,7 +467,8 @@ def schedule_list(root):
             if "script" in args:
                 args["script"] = args["script"][:200]
             item.update(op=s.get("op"), args=args, cron=s.get("cron"), tz=s.get("tz"),
-                        note=s.get("note"), until=s.get("until"))
+                        note=s.get("note"), until=s.get("until"), max_runs=s.get("max_runs", 0),
+                        count_succeeded_only=s.get("count_succeeded_only", False))
         except FileNotFoundError:
             item["definition"] = "removed"
         except ValueError:
@@ -452,7 +476,7 @@ def schedule_list(root):
         try:
             st = tc.read_json(stf)
             item.update({k: st.get(k) for k in ("status", "next_run", "last_run_at", "last_status",
-                                                 "run_count", "error")})
+                                                 "run_count", "succeeded_count", "error")})
             if st.get("last_error"):
                 item["last_error"] = st["last_error"]  # the prod agent failed while handling this schedule
             if st.get("status") == "awaiting_approval":
@@ -580,6 +604,10 @@ def main():
     _add_op_args(p)
     p.add_argument("--days", type=float, default=7, help="stop after this many days (default 7)")
     p.add_argument("--tz", choices=["local", "utc"], default="local")
+    p.add_argument("--max-runs", type=int, default=0, help="stop after this many runs (default 0 = no limit)")
+    p.add_argument("--count-succeeded-only", action="store_true",
+                   help="with --max-runs: only successful runs count toward the limit")
+    p.add_argument("--until", help="ISO stop timestamp (no offset = UTC); replaces --days")
     ssub.add_parser("list")
     p = ssub.add_parser("remove"); p.add_argument("id", type=int)
     p = ssub.add_parser("disable", help="pause a schedule: for a while (--for 1h|12h|3d) or until enabled")
@@ -687,7 +715,8 @@ def main():
         if a.cmd == "schedule":
             if a.scmd == "add":
                 args = parse_kv(a.kv, a.args_json, a.code, a.file)
-                sid = schedule_add(root, a.cron, a.op, args, a.days, a.tz, a.timeout, a.note, a.db)
+                sid = schedule_add(root, a.cron, a.op, args, a.days, a.tz, a.timeout, a.note, a.db,
+                              a.max_runs, a.count_succeeded_only, a.until)
                 now = datetime.now() if a.tz == "local" else datetime.now(timezone.utc).replace(tzinfo=None)
                 out = {"id": sid, "cron": talkdisk_cron.validate(a.cron),
                        "next_run_estimate": talkdisk_cron.Cron(a.cron).next_after(now).isoformat()}
