@@ -1,111 +1,191 @@
-# talkdisk — dev ↔ prod bridge over a shared folder
+# talkdisk: dev ↔ prod bridge over a shared folder
 
-The AI harness on DEV writes a job file. The agent on PROD picks it up, runs it, and writes the result back. A running PROD job can also talk back: it can ask DEV a question, or read and update values in a store on DEV. Stdlib only, Python 3.8+.
+The AI harness on **DEV** has no network path to production. **PROD** can reach SQL Server, the VM disk and Azure Blob Storage. Both machines can see the same folder: DEV's `C:\talkdisk`, which PROD sees as `\\tsclient\Z\talkdisk` through RDP drive redirection.
+
+DEV writes a request file to that folder. The agent on PROD runs it, but only if it is one of a **fixed catalog of operations**. PROD then writes the result back.
 
 ```
-DEV (AI harness)                         shared folder                      PROD (az/databricks/SQL)
-dev_client.py / mcp_server.py ──► inbox/00000042.json ──claim──► running/ ──► prod_agent.py runs it
-                              ◄── outbox/00000042.json ◄──────── result      └─► done/  (marked as run)
-
-mcp_server.py (dev_reply,     ◄── to_dev/inbox/00000007.json ◄── job code: ask_dev(), kv_get(), kv_set()
-  responder thread for kv)    ──► to_dev/outbox/00000007.json ──► answer / value returned to the job
+DEV (AI harness)                     shared folder                       PROD
+mcp_server.py / dev_client.py ──► inbox/00000042.json ──claim──► running/ ──► prod_agent.py
+                              ◄── outbox/00000042.json ◄─────── result     └─► done/ (marked as run)
+                                  pending_approval/ ◄── powershell.run waits for a person on PROD
+                                  schedules/<id>.json ──► cron, run by PROD; results in schedules/runs/
+                              ◄── to_dev/ ◄── PROD asks DEV a question / reads or writes a value (CLI)
 ```
 
-| File | Machine | Purpose |
+**Docs:**
+- [docs/SETUP.md](docs/SETUP.md): start PROD and DEV, and connect Claude Code or GitHub Copilot.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the design and the security model.
+- [docs/TODO.md](docs/TODO.md): the roadmap and what remains before production.
+
+Requires Python 3.9 or later. The core uses only the standard library. Optional on PROD: `pyodbc` (for SQL), `pyarrow` (`blob.parquet`), and `deltalake` (`delta.head`).
+
+## What PROD accepts (and nothing else)
+
+| Operation | What it does | Guard rails |
 |---|---|---|
-| `talkdisk_common.py` | both | layout, atomic writes, ID allocation (SQLite on the sender's local disk) |
-| `prod_agent.py` | prod | polls `inbox/`, runs jobs, writes `outbox/`, moves the job to `done/` |
-| `talkdisk_prod.py` | prod | used by job code (or as a CLI) to talk back: `ask_dev`, `kv_get`, `kv_set`, `kv_delete`, `kv_list` |
-| `cleanup.py` | either | deletes files older than 24h in both directions |
-| `dev_client.py` | dev | CLI: `run`, `submit`, `result`, `status` |
-| `dev_responder.py` | dev | answers prod's kv requests; CLI `serve`, `list`, `reply`, `kv-list` |
-| `mcp_server.py` | dev | all MCP tools, plus a background responder for kv requests |
+| `sql.select` | One read-only `SELECT` / `WITH … SELECT` statement; returns columns and rows | Static check rejects DML, DDL, `EXEC`, `SELECT INTO`, multiple statements, `xp_`/`sp_` calls and `OPENROWSET`. The connection uses `ApplicationIntent=ReadOnly`, autocommit off and **always rolls back**. Row, byte and time limits apply. Only hosts with credentials in the `.env` can be queried. |
+| `file.list` | List a folder: name, size, modified and created times; optional glob, recursive | Only inside `TALKDISK_FILE_ROOTS`. Symlinks and `..` cannot escape. |
+| `file.exists` | Does a path or glob exist (with metadata) | Same |
+| `file.wait` | Poll until a path or glob exists; `min_size`, and `stable_sec` (size unchanged for N seconds) | Same; at most 1 hour |
+| `blob.list` | Blobs under a prefix: size, timestamps, tier, lease | Only accounts in `TALKDISK_BLOB_ACCOUNTS`; names validated; uses `az … --auth-mode login` |
+| `blob.show` | One blob's properties: size, timestamps, type, tier, copy/archive status, lease | Same |
+| `blob.exists` / `blob.wait` | Does a blob exist / poll until it exists | Same |
+| `blob.break_lease` | **Write:** break the blob's lease | Same; can be made approval-gated with `--approval-ops blob.break_lease` |
+| `blob.head` | First N lines of a text blob (at most 100) | Downloads only a byte range |
+| `blob.read` | A text blob, up to 1 MB (maximum 5 MB) | Byte-range download |
+| `blob.parquet` | Schema, row count, row groups and first rows (at most 100); optional columns | Size cap `TALKDISK_MAX_DOWNLOAD_MB` |
+| `delta.info` | Delta table version, schema, partition columns, configuration and recent history | Read from `_delta_log` |
+| `delta.head` | First rows (at most 100) of a Delta table, optionally at a version | Read-only via `deltalake` |
+| `powershell.run` | Run a PowerShell script | **Needs human approval on PROD** (default `--approval manual`) |
+
+Run `python talkdisk_ops.py --list-ops` to print the catalog with its arguments. Arguments are validated on DEV before anything is written, and again on PROD before anything runs. Any other job, including the old free-form `python`/`cmd` jobs or a hand-edited file, comes back `rejected`.
+
+## Human approval (PowerShell)
+
+With `--approval manual` (the default), approval-gated operations wait in `pending_approval/` until a person on PROD acts:
+
+```bat
+python prod_agent.py approvals            :: shows each waiting request, including the full script
+python prod_agent.py approve 42           :: asks you to type "approve"
+python prod_agent.py reject 42 --reason "not needed"
+```
+
+- **The decision lives only on PROD.** The decision, and the exact content that was approved, are stored on PROD's **local disk** (`~/.talkdisk/approvals`). Nothing in the shared folder can approve a request.
+- **PROD runs the approved copy.** PROD runs its own local copy of the request. Editing the file on the share after approval has no effect.
+- **One-off timeout.** A job that isn't approved within `--approval-timeout` seconds (default 3600) expires.
+- **Schedules.** A schedule needs approval once. If its operation or arguments change, it needs approval again.
+- **Turning it off.** `--approval off` runs PowerShell directly. `--approval-ops "blob.break_lease"` adds more operations to the approval gate.
+
+## Cron schedules
+
+The AI or a developer defines a schedule on DEV. The PROD agent runs it.
+
+```bash
+python3 dev_client.py schedule add "*/15 * * * *" file.exists 'path=D:\landing\*.csv' --days 7
+python3 dev_client.py schedule add "0 7 * * MON-FRI" sql.select host=reporting "query=SELECT COUNT(*) FROM dbo.Txs" --tz utc
+python3 dev_client.py schedule list            # status, next run, last result
+python3 dev_client.py schedule runs 43         # latest results
+python3 dev_client.py schedule remove 43
+```
+
+- **Expressions:** only standard 5-field cron (`minute hour day-of-month month day-of-week`). Ranges, steps, lists and names work; `@daily`, seconds fields, `L`, `W` and `?` are rejected.
+- **Clock:** prod local time by default, or `--tz utc`.
+- **End date required:** every schedule has an end date (`--days`, default 7). The agent rejects any schedule longer than `--max-schedule-days` (default 30).
+- **No catch-up:** minutes missed while the agent was down or busy are skipped. A schedule never fires twice in one minute, and never in the minute it was registered.
+- **One agent:** run only **one** agent per shared folder.
+
+## Audit and performance metrics
+
+Every job is recorded in DEV's local SQLite database (`~/.talkdisk/jobs.db`):
+
+- **Who and what:** submitter, dev and prod host, operation, the exact arguments with a SHA-256, and the note.
+- **Timeline:** `created_at` → `picked_up_at` → `approval_requested_at` → `approval_decided_at` (with `approved_by` and the decision) → `started_at` → `finished_at` → `result_seen_at`.
+- **Outcome:** status, exit code, error, rows or items returned, truncated flag, result size and agent version.
+- **Durations:** queue wait, approval wait, run time, total and end-to-end. Cross-machine durations are corrected by `clock_skew_sec`, estimated from the agent heartbeat.
+- **Other tables:** `schedule_runs` has one row per scheduled run. `prod_requests` has one row per PROD → DEV request, with response time.
+
+PROD never opens this database. It stamps the timings into each result file, and DEV copies them in (a "sync"). The MCP server syncs every 10 seconds; you can also run it by hand:
+
+```bash
+python3 dev_client.py history --limit 20        # or --id 42 for one full audit row
+python3 dev_client.py stats --since 2026-12-01  # per op: statuses, success rate, p50/p95 timings
+python3 dev_client.py sync
+```
+
+Results are deleted from the share after 1 day, so something must sync at least daily. The MCP server does this whenever a Claude Code session is open.
 
 ## Setup
 
-Pick one folder on the DEV C: drive, for example `C:\talkdisk`:
-- DEV (WSL) sees it as `/mnt/c/talkdisk`
-- PROD sees it as `\\tsclient\Z\talkdisk` (adjust to your mapping)
+**PROD** (in the RDP session where `\\tsclient\Z` is mapped):
 
-**PROD:** copy `talkdisk_common.py`, `prod_agent.py`, `talkdisk_prod.py`, and `cleanup.py` to a local folder such as `C:\talkdisk-agent`, then run:
+1. Copy `talkdisk_common.py`, `talkdisk_ops.py`, `talkdisk_sql.py`, `talkdisk_cron.py`, `prod_agent.py`, `talkdisk_prod.py` and `cleanup.py` to a local folder, for example `C:\talkdisk-agent`.
+2. Copy `.env.example` to `C:\talkdisk-agent\.env` and fill it in: SQL credentials per host, `TALKDISK_FILE_ROOTS`, `TALKDISK_BLOB_ACCOUNTS`. Never place it on the share.
+3. Install the packages and log in:
 
-```bat
-set SQL_USER=...            & rem secrets stay in PROD env vars only
-set SQL_PASSWORD=...
-az login --use-device-code
-databricks auth login
-python C:\talkdisk-agent\prod_agent.py --root \\tsclient\Z\talkdisk
-```
+   ```bat
+   pip install pyodbc pyarrow deltalake
+   az login --use-device-code
+   ```
+4. Start the agent:
 
-To restrict which kinds of job the agent runs, pass `--allow python`. The default allows `python,powershell,cmd`.
+   ```bat
+   python C:\talkdisk-agent\prod_agent.py --root \\tsclient\Z\talkdisk
+   ```
+5. Schedule cleanup hourly:
 
-**Cleanup:** schedule it on PROD, hourly:
-
-```bat
-schtasks /create /tn talkdisk-cleanup /sc hourly ^
-  /tr "python C:\talkdisk-agent\cleanup.py --root \\tsclient\Z\talkdisk"
-```
+   ```bat
+   schtasks /create /tn talkdisk-cleanup /sc hourly /tr "python C:\talkdisk-agent\cleanup.py --root \\tsclient\Z\talkdisk"
+   ```
 
 **DEV:**
 
 ```bash
 export TALKDISK_ROOT=/mnt/c/talkdisk
 python3 dev_client.py status
-python3 dev_client.py run python -c "import pyodbc; print(pyodbc.drivers())"
-python3 dev_client.py run cmd -c "az account show --query name"
-
+python3 dev_client.py run sql.select host=reporting "query=SELECT TOP 5 name FROM sys.tables"
+python3 dev_client.py run blob.show account=mystorageacct container=raw name=2026/12/03/txs.parquet
+python3 dev_client.py run powershell.run -f restart.ps1 --note "restart ingestion service"
 ```
 
 ### MCP tools for the AI harness
 
-`.mcp.json` in this folder registers the `talkdisk` server for Claude Code. Approve it once when Claude Code asks, or under `/mcp`. To use it from any folder, register it at user scope instead:
+Three config files register the `talkdisk` server for this folder:
+- `.mcp.json`: Claude Code and GitHub Copilot CLI.
+- `.vscode/mcp.json`: GitHub Copilot Chat in VS Code.
 
-```bash
-claude mcp add talkdisk -s user -e TALKDISK_ROOT=/mnt/c/talkdisk -- \
-    python3 /home/t/clone/mcp-talking-disk/mcp_server.py
-```
+Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.md#3-connect-the-mcp-server-to-ai-tools).
 
 | Tool | Does |
 |---|---|
-| `prod_run(kind, code, timeout?, note?, wait?)` | queue a job and wait up to 240s; if it's still running, returns the job ID |
-| `prod_submit(kind, code, timeout?, note?)` | queue a job without waiting; returns the job ID |
-| `prod_result(id, wait?)` | fetch the result, or the current state if it isn't done |
-| `prod_status()` | whether the prod agent is alive, and how many jobs are queued |
-| `dev_requests(job_id?)` | questions prod jobs are waiting on |
-| `dev_reply(id, answer, decline?)` | answer a question, or decline it (the prod job then gets an error) |
-| `dev_kv(op, key?, value?, prefix?)` | get, set, delete or list values in the store prod jobs use |
+| `prod_sql` | read-only SELECT |
+| `prod_file` | `list` / `exists` / `wait` on the prod VM |
+| `prod_blob` | `list` / `show` / `exists` / `wait` / `break_lease` / `head` / `read` / `parquet` |
+| `prod_delta` | `info` / `head` |
+| `prod_powershell` | script; returns `awaiting_approval` until a person on prod approves |
+| `prod_result`, `prod_status` | fetch a result; is the agent alive |
+| `prod_schedule_add` / `_list` / `_remove` / `_runs` | cron schedules |
+| `prod_history`, `prod_stats` | audit trail and performance summary |
+| `dev_requests`, `dev_reply`, `dev_kv` | answer PROD's questions; the shared value store |
 
-If a job asks a question while `prod_run` or `prod_result` is waiting, the call returns at once with `state: "waiting_for_dev"` and the question. Answer it with `dev_reply`, then call `prod_result` again.
+Each call blocks for at most 240 seconds. After that it returns the job ID, and the AI collects the result with `prod_result`.
 
-## PROD talking back to DEV
+## PROD → DEV channel
 
-Inside a job (the agent puts its folder on `PYTHONPATH` and sets `TALKDISK_ROOT` and `TALKDISK_JOB_ID`):
+From a PROD shell (or a script a person runs there):
 
-```python
-from talkdisk_prod import ask_dev, kv_get, kv_set, kv_delete, kv_list, DevRequestError
-
-month = ask_dev("Which month should I export?", timeout=600, context={"table": "txs"})
-region = kv_get("cfg.region", default="eu-west")
-kv_set("etl.last_run", {"rows": 1234, "ok": True})
+```bat
+python talkdisk_prod.py ask "Is it OK to restart the cluster?"
+python talkdisk_prod.py kv-get etl.last_run
+python talkdisk_prod.py kv-set etl.last_run "{\"rows\": 1234}"
 ```
 
-From a PROD shell: `python talkdisk_prod.py ask "..."`, `kv-get KEY`, `kv-set KEY JSON`, `kv-delete KEY`, `kv-list [PREFIX]`.
-
-- **`ask`** waits for the AI or a person on DEV (`dev_reply`, or `python dev_responder.py reply ID "answer"`). If nobody answers within the timeout, `DevRequestError` is raised and the stale question is dropped.
-- **`kv_*`** is answered automatically from a SQLite store on DEV (`~/.talkdisk/kv.db`, override with `TALKDISK_KV_DB`). Values are JSON; keys up to 256 characters, values up to 1 MB. Each value records who last changed it (`dev-ai`, or `prod:<host>/<user> job=<id>`).
-- **Who answers kv requests:** the MCP server, while a Claude Code session is open. Without one, run `python3 dev_responder.py serve`. If nothing answers, prod gets `DevRequestError` after the timeout (60s default for kv).
-- **Request IDs** come from a SQLite file on PROD's local disk (`~/.talkdisk/requests.db`, override with `TALKDISK_PROD_DB`), separate from DEV's job IDs.
-- **Audit log:** `to_dev/dev.log` records each request and reply.
-- **Keep sensitive data out:** anything prod sends ends up on DEV and in the AI's context, so never send secrets, customer PII or customer financial data this way.
+`ask` is answered by the AI or a person on DEV (`dev_reply`). `kv_*` requests are answered automatically from `~/.talkdisk/kv.db` on DEV while the MCP server (or `python3 dev_responder.py serve`) runs.
 
 ## Behaviour
 
-- **IDs:** zero-padded and strictly increasing, allocated on DEV from a local SQLite DB (`~/.talkdisk/jobs.db`, override with `TALKDISK_DB` or `--db`). Many jobs can be submitted at once: `BEGIN IMMEDIATE` serialises allocation and `AUTOINCREMENT` never reuses an ID. The DB also records each submission (kind, note, user, time). It **must not** live on the shared folder, because SQLite locking is unreliable over SMB/RDP redirection; the client refuses a DB path inside the root. A new or lost DB is seeded from the highest ID still in the folder.
-- **Atomic files:** every file is written as `*.tmp` and then renamed, so neither side reads a half-written file.
-- **Claiming a job:** PROD renames `inbox/` → `running/`. When the job finishes, PROD writes the result to `outbox/` and moves the job to `done/`. That move is how a job is marked as run.
-- **Jobs are run once at most:** if the agent restarts while a job is in `running/`, the job gets an error result and is **not** re-run.
-- **TTL (default 1h):** a job that sits in the queue longer than its TTL comes back as `expired` and is not run. A stale command from yesterday will never fire.
-- **Result statuses:** `ok`, `failed` (non-zero exit), `timeout`, `rejected` (kind not allowed), `expired`, `error`.
-- **Audit log:** `agent.log` records each job's ID, kind, submitter, note, and final status.
-- **Liveness:** `agent.heartbeat` is updated on every poll. `status` reports the agent as alive if the heartbeat is less than 30s old.
-- **Output cap:** stdout and stderr are each capped at 1M characters.
+- **IDs:** strictly increasing, allocated from SQLite on the **sender's** local disk. Dev → prod IDs come from `~/.talkdisk/jobs.db` on DEV; prod → dev IDs from `~/.talkdisk/requests.db` on PROD. Never put these databases on the share, where SQLite locking is unreliable.
+- **Atomic writes:** every file is written as `*.tmp` and then renamed.
+- **Run once at most:** if the agent restarts while a job is in `running/`, the job is reported as an error and not re-run.
+- **TTL:** a job not started within its TTL (default 1h) comes back `expired`.
+- **Statuses:**
+
+  | Status | Meaning |
+  |---|---|
+  | `ok` | Succeeded |
+  | `not_met` | A wait timed out |
+  | `rejected` | Blocked by a guard rail, not allowed, or declined by an approver |
+  | `config_error` | Something is missing on prod, such as credentials, `az login` or a package |
+  | `failed` | The operation ran but returned an error |
+  | `timeout` | Killed for running too long |
+  | `expired` | Not started within its TTL, or not approved in time |
+  | `error` | Unexpected agent error |
+- **Logs:** `agent.log` on the share records each job and approval. `to_dev/dev.log` records each request from prod.
+- **Cleanup:** `cleanup.py` deletes job files and schedule runs older than 24h. Schedule definitions and the ID databases are kept.
+
+## Tests
+
+```bash
+uv sync --extra data
+uv run pytest            # 141 tests; stand-in az and pwsh in tests/fakebin
+```
