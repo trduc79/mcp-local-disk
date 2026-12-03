@@ -22,8 +22,8 @@ Folder layout under the shared root (both machines see the same folder):
 
 Each direction numbers its own messages from a SQLite DB on the *sender's*
 local disk (never on the share: SQLite locking is unreliable over SMB/RDP):
-  DEV  -> PROD jobs:     ~/.talkdisk/jobs.db      (TALKDISK_DB)
-  PROD -> DEV requests:  ~/.talkdisk/requests.db  (TALKDISK_PROD_DB, on prod)
+  DEV  -> PROD jobs:     <project>/.talkdisk/jobs.db (TALKDISK_DB)
+  PROD -> DEV requests:  <project>/.talkdisk/requests.db (TALKDISK_PROD_DB, on prod)
 
 Every file is written to "<name>.tmp" first and then renamed, so a reader never
 sees a half-written file. Stdlib only, Python 3.8+.
@@ -37,6 +37,8 @@ from datetime import datetime, timezone
 SUBDIRS = ("inbox", "running", "done", "outbox")
 ID_WIDTH = 8
 ROOT_ENV = "TALKDISK_ROOT"
+DATA_DIR_ENV = "TALKDISK_DATA_DIR"
+DEFAULT_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".talkdisk")
 DB_ENV = "TALKDISK_DB"
 PROD_DB_ENV = "TALKDISK_PROD_DB"
 TO_DEV = "to_dev"
@@ -69,6 +71,11 @@ def schedules_dir(root):
     return os.path.join(root, SCHEDULES)
 
 
+def schedule_control_dir(root):
+    """DEV-owned pause switches: schedules/control/<id>.json (absent = enabled)."""
+    return os.path.join(schedules_dir(root), "control")
+
+
 def channel_dirs(root):
     """Both channel base folders: jobs to prod (root) and requests to dev."""
     return (root, to_dev_dir(root))
@@ -79,7 +86,7 @@ def ensure_layout(root):
         for sub in SUBDIRS:
             os.makedirs(os.path.join(base, sub), exist_ok=True)
     os.makedirs(os.path.join(root, "pending_approval"), exist_ok=True)
-    for sub in ("state", "runs"):
+    for sub in ("state", "runs", "control"):
         os.makedirs(os.path.join(schedules_dir(root), sub), exist_ok=True)
 
 
@@ -106,9 +113,14 @@ def read_json(path):
         return json.load(fh)
 
 
+def data_dir():
+    """Local state folder (SQLite DBs, audit logs): <project>/.talkdisk, which is gitignored.
+    Override with TALKDISK_DATA_DIR. Never put it on the shared folder."""
+    return os.path.abspath(os.path.expanduser(os.environ.get(DATA_DIR_ENV) or DEFAULT_DATA_DIR))
+
+
 def resolve_db(db=None, env=DB_ENV, default="jobs.db"):
-    return os.path.abspath(os.path.expanduser(
-        db or os.environ.get(env) or os.path.join("~", ".talkdisk", default)))
+    return os.path.abspath(os.path.expanduser(db or os.environ.get(env) or os.path.join(data_dir(), default)))
 
 
 def _max_id_in_folder(channel_dir, extra_dirs=()):

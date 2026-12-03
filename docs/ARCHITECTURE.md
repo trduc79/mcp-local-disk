@@ -75,9 +75,9 @@ Local-only state, never on the share:
 
 | Where | File | Purpose |
 |---|---|---|
-| DEV | `~/.talkdisk/jobs.db` | job and schedule IDs, full audit and timing columns, `schedule_runs`, `prod_requests` |
-| DEV | `~/.talkdisk/kv.db` | the value store that prod reads and writes through requests |
-| PROD | `~/.talkdisk/requests.db` | IDs for prod → dev requests |
+| DEV | `.talkdisk/jobs.db` | job and schedule IDs, full audit and timing columns, `schedule_runs`, `prod_requests` |
+| DEV | `.talkdisk/kv.db` | the value store that prod reads and writes through requests |
+| PROD | `.talkdisk/requests.db` | IDs for prod → dev requests |
 | PROD | `~/.talkdisk/approvals/` | approval requests, decisions and the approved content |
 | PROD | `C:\talkdisk-agent\.env` | SQL credentials and allowlists |
 
@@ -190,8 +190,9 @@ Tests cover 15 allowed and 37 blocked queries, including bypass attempts.
   - never fires twice in one minute, and never in the minute it was registered,
   - records `last_fired_minute` **before** running, so a crash can't cause a double run.
 - **No catch-up.** Missed minutes (agent down or busy) are skipped.
-- **Results.** Each run writes `schedules/runs/<id>/<minute>.json`. Status is kept in `schedules/state/<id>.json`: `active`, `awaiting_approval`, `rejected`, `expired` or `removed`.
-- **Removal.** DEV deletes the definition file. Cleanup never deletes schedule definitions by age.
+- **Results.** Each run writes `schedules/runs/<id>/<minute>.json`. Status is kept in `schedules/state/<id>.json`: `active`, `disabled`, `awaiting_approval`, `rejected`, `expired` or `removed`.
+- **Pausing.** DEV writes `schedules/control/<id>.json` (`{disabled, until, set_by, reason}`); deleting it re-enables. While a pause is active the state is `disabled` and nothing fires; a timed pause (`until`) ends by itself. Runs missed during a pause are skipped, never caught up. A pause needs no approval and does not change the definition, so an approved schedule stays approved. An unreadable switch file fails safe (stays paused). The schedule's own `until` end date still applies.
+- **Removal.** DEV deletes the definition file (and its pause switch). Cleanup never deletes schedule definitions by age.
 - **One agent only.** Run only one agent per folder; two agents would both fire.
 
 ## 10. Audit and performance metrics
@@ -242,7 +243,7 @@ Catalog jobs can't run custom code, so today this channel is used from a **PROD 
 - **Tools:**
   - `prod_sql`, `prod_file`, `prod_blob`, `prod_delta`, `prod_powershell`
   - `prod_result`, `prod_status`
-  - `prod_schedule_add`, `prod_schedule_list`, `prod_schedule_remove`, `prod_schedule_runs`
+  - `prod_schedule_add`, `prod_schedule_list`, `prod_schedule_disable`, `prod_schedule_enable`, `prod_schedule_remove`, `prod_schedule_runs`
   - `prod_history`, `prod_stats`
   - `dev_requests`, `dev_reply`, `dev_kv`
   - `dev_databricks` (local Databricks CLI per profile; see `talkdisk_databricks.py` for guard rails)

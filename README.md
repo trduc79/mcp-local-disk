@@ -77,7 +77,7 @@ python3 dev_client.py schedule remove 43
 
 ## Audit and performance metrics
 
-Every job is recorded in DEV's local SQLite database (`~/.talkdisk/jobs.db`):
+Every job is recorded in DEV's local SQLite database (`.talkdisk/jobs.db` in the project folder, which is gitignored; override with `TALKDISK_DATA_DIR`):
 
 - **Who and what:** submitter, dev and prod host, operation, the exact arguments with a SHA-256, and the note.
 - **Timeline:** `created_at` → `picked_up_at` → `approval_requested_at` → `approval_decided_at` (with `approved_by` and the decision) → `started_at` → `finished_at` → `result_seen_at`.
@@ -144,10 +144,10 @@ Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.
 | `prod_delta` | `info` / `head` |
 | `prod_powershell` | script; returns `awaiting_approval` until a person on prod approves |
 | `prod_result`, `prod_status` | fetch a result; is the agent alive |
-| `prod_schedule_add` / `_list` / `_remove` / `_runs` | cron schedules |
+| `prod_schedule_add` / `_list` / `_disable` / `_enable` / `_remove` / `_runs` | cron schedules; `_disable` pauses for a `duration` (`30m`, `12h`, `3d`, `1d12h`), until a timestamp, or until `_enable` |
 | `prod_history`, `prod_stats` | audit trail and performance summary |
 | `dev_requests`, `dev_reply`, `dev_kv` | answer PROD's questions; the shared value store |
-| `dev_databricks` | Databricks CLI on DEV (`login` / `profiles` / `run`); pass `profile` on every call. Read-only verbs by default; set `TALKDISK_DATABRICKS_ALLOW_WRITE=1` to lift, `TALKDISK_DATABRICKS_PROFILES=a,b` to restrict profiles. Runs locally, not through the prod agent; calls are logged to `~/.talkdisk/databricks_audit.log` |
+| `dev_databricks` | Databricks CLI on DEV (`login` / `profiles` / `run`); pass `profile` on every call. Read-only verbs by default; set `TALKDISK_DATABRICKS_ALLOW_WRITE=1` to lift, `TALKDISK_DATABRICKS_PROFILES=a,b` to restrict profiles. Runs locally, not through the prod agent; calls are logged to `.talkdisk/databricks_audit.log` |
 
 Each call blocks for at most 240 seconds. After that it returns the job ID, and the AI collects the result with `prod_result`.
 
@@ -161,11 +161,11 @@ python talkdisk_prod.py kv-get etl.last_run
 python talkdisk_prod.py kv-set etl.last_run "{\"rows\": 1234}"
 ```
 
-`ask` is answered by the AI or a person on DEV (`dev_reply`). `kv_*` requests are answered automatically from `~/.talkdisk/kv.db` on DEV while the MCP server (or `python3 dev_responder.py serve`) runs.
+`ask` is answered by the AI or a person on DEV (`dev_reply`). `kv_*` requests are answered automatically from `.talkdisk/kv.db` on DEV while the MCP server (or `python3 dev_responder.py serve`) runs.
 
 ## Behaviour
 
-- **IDs:** strictly increasing, allocated from SQLite on the **sender's** local disk. Dev → prod IDs come from `~/.talkdisk/jobs.db` on DEV; prod → dev IDs from `~/.talkdisk/requests.db` on PROD. Never put these databases on the share, where SQLite locking is unreliable.
+- **IDs:** strictly increasing, allocated from SQLite on the **sender's** local disk. Dev → prod IDs come from `.talkdisk/jobs.db` on DEV; prod → dev IDs from `.talkdisk/requests.db` on PROD. Never put these databases on the share, where SQLite locking is unreliable.
 - **Atomic writes:** every file is written as `*.tmp` and then renamed.
 - **Run once at most:** if the agent restarts while a job is in `running/`, the job is reported as an error and not re-run.
 - **TTL:** a job not started within its TTL (default 1h) comes back `expired`.

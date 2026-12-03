@@ -8,7 +8,7 @@ Registered for this folder in .mcp.json. Tools:
   prod_delta        info / head of a Delta table in blob storage
   prod_powershell   run a script (waits for human approval on prod in manual mode)
   prod_result       fetch a job result      prod_status   is the prod agent alive
-  prod_schedule_add / _list / _remove / _runs   cron schedules run by the prod agent
+  prod_schedule_add / _list / _disable / _enable / _remove / _runs   cron schedules run by the prod agent
   dev_requests / dev_reply / dev_kv            requests PROD sends back to DEV
   dev_databricks    Databricks CLI on DEV (profiles -> prod workspaces): login / profiles / run
 
@@ -128,6 +128,16 @@ TOOLS = [
          "note": _NOTE}, "required": ["cron", "op", "args"]}},
     {"name": "prod_schedule_list", "description": "List schedules with status, next run, last result.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "prod_schedule_disable",
+     "description": "Pause a schedule without removing it. Give duration (e.g. 30m, 1h, 12h, 3d, 1d12h) or "
+                    "until (ISO timestamp, no timezone = UTC) to resume automatically; give neither to keep it "
+                    "disabled until prod_schedule_enable. Runs missed while paused are skipped, not caught up. "
+                    "The schedule's own end date still applies.",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "integer"}, "duration": {"type": "string"}, "until": {"type": "string"},
+         "reason": {"type": "string"}}, "required": ["id"]}},
+    {"name": "prod_schedule_enable", "description": "Resume a paused schedule immediately.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
     {"name": "prod_schedule_remove", "description": "Remove a schedule (prod stops running it).",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
     {"name": "prod_schedule_runs", "description": "Latest run results of a schedule.",
@@ -225,6 +235,14 @@ def call_tool(name, args):
         if talkdisk_ops.needs_approval(args["op"]):
             out["hint"] = "needs approval on prod: python prod_agent.py approve %d" % sid
         return _dump(out), False
+    if name == "prod_schedule_disable":
+        ctl = dc.schedule_disable(root, int(args["id"]), args.get("duration"), args.get("until"),
+                                  args.get("reason", ""))
+        return _dump({"id": ctl["id"], "disabled_until": ctl["until"] or "until enabled",
+                      "state": "paused; prod agent applies it within seconds"}), False
+    if name == "prod_schedule_enable":
+        return _dump({"id": args["id"], "enabled": True,
+                      "was_disabled": dc.schedule_enable(root, int(args["id"]))}), False
     if name == "prod_schedule_list":
         return _dump(dc.schedule_list(root)), False
     if name == "prod_schedule_remove":

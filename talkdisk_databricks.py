@@ -25,6 +25,8 @@ import shlex
 import shutil
 import subprocess
 
+import talkdisk_common as tc
+
 BIN_ENV = "TALKDISK_DATABRICKS_BIN"
 WRITE_ENV = "TALKDISK_DATABRICKS_ALLOW_WRITE"
 PROFILES_ENV = "TALKDISK_DATABRICKS_PROFILES"
@@ -133,9 +135,7 @@ def validate_run(args, allow_write=None):
 
 
 def _audit(entry):
-    path = os.environ.get(AUDIT_ENV) or os.path.join(
-        os.path.dirname(os.environ.get("TALKDISK_DB") or os.path.expanduser("~/.talkdisk/jobs.db")),
-        "databricks_audit.log")
+    path = os.environ.get(AUDIT_ENV) or os.path.join(tc.data_dir(), "databricks_audit.log")
     entry = dict(entry, at=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"))
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)

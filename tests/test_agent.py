@@ -275,3 +275,81 @@ def test_cli_schedule_add_rejects_bad_cron(env):
     out = subprocess.run([sys.executable, os.path.join(REPO, "dev_client.py"), "schedule", "add", "@daily",
                           "file.exists", "path=%s" % env.files], capture_output=True, text=True)
     assert out.returncode == 2 and "5 fields" in out.stderr
+
+
+# ------------------------------------------------------- pausing schedules
+
+def _sched(env, sid):
+    return [x for x in dc.schedule_list(env.root) if x["id"] == sid][0]
+
+
+def test_disable_until_enabled_skips_runs_and_does_not_catch_up(env, monkeypatch):
+    agent = make_agent(env)
+    clock = Clock(datetime(2026, 12, 3, 10, 0, 5))
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    agent.process_schedules()
+    dc.schedule_disable(env.root, sid, reason="maintenance")
+    for minute in (1, 2, 3):
+        clock.now = datetime(2026, 12, 3, 10, minute, 1)
+        agent.process_schedules()
+    assert runs(env, sid) == []
+    s = _sched(env, sid)
+    assert s["disabled"] and s["disabled_until"] == "until enabled" and s["disabled_reason"] == "maintenance"
+    assert dc.schedule_enable(env.root, sid) is True
+    assert dc.schedule_enable(env.root, sid) is False
+    clock.now = datetime(2026, 12, 3, 10, 4, 1)
+    agent.process_schedules()
+    assert [r["scheduled_minute"] for r in runs(env, sid)] == ["2026-12-03T10:04"]  # no backlog
+    assert "disabled" not in _sched(env, sid) and _sched(env, sid)["status"] == "active"
+
+
+def test_timed_disable_resumes_by_itself(env, monkeypatch):
+    agent = make_agent(env)
+    clock = Clock(datetime(2026, 12, 3, 10, 0, 5))
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    agent.process_schedules()
+    ctl = dc.schedule_disable(env.root, sid, duration="1h")
+    assert dc.schedule_pause_info(env.root, sid)["until"] == ctl["until"]
+    clock.now = datetime(2026, 12, 3, 10, 1, 1)
+    agent.process_schedules()
+    assert runs(env, sid) == [] and _sched(env, sid)["status"] == "disabled"
+    # elapsed pause: rewrite the switch so it ended a minute ago
+    path = os.path.join(tc.schedule_control_dir(env.root), tc.job_name(sid))
+    c = tc.read_json(path)
+    c["until"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds")
+    tc.write_json_atomic(path, c)
+    assert dc.schedule_pause_info(env.root, sid) is None
+    clock.now = datetime(2026, 12, 3, 10, 2, 1)
+    agent.process_schedules()
+    assert len(runs(env, sid)) == 1 and _sched(env, sid)["status"] == "active"
+
+
+def test_unreadable_control_file_fails_safe(env, monkeypatch):
+    agent = make_agent(env)
+    clock = Clock(datetime(2026, 12, 3, 10, 0, 5))
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
+    agent.process_schedules()
+    with open(os.path.join(tc.schedule_control_dir(env.root), tc.job_name(sid)), "w") as fh:
+        fh.write("{not json")
+    clock.now = datetime(2026, 12, 3, 10, 1, 1)
+    agent.process_schedules()
+    assert runs(env, sid) == []
+
+
+def test_disable_validation_and_remove_cleans_switch(env):
+    sid = dc.schedule_add(env.root, "0 * * * *", "file.exists", {"path": str(env.files)})
+    for kwargs in ({"duration": "soon"}, {"duration": "0m"}, {"duration": "1h", "until": "2030-01-01"},
+                   {"until": "2000-01-01T00:00:00Z"}, {"duration": "999d"}, {"until": "garbage"}):
+        with pytest.raises(ValueError):
+            dc.schedule_disable(env.root, sid, **kwargs)
+    with pytest.raises(ValueError):
+        dc.schedule_disable(env.root, 99999, duration="1h")
+    for text, secs in (("30m", 1800), ("1h", 3600), ("12h", 43200), ("3d", 259200), ("1d12h", 129600),
+                       ("1 hour", 3600), ("2 days", 172800)):
+        assert dc.parse_duration(text).total_seconds() == secs
+    dc.schedule_disable(env.root, sid)
+    assert dc.schedule_remove(env.root, sid)
+    assert not os.path.exists(os.path.join(tc.schedule_control_dir(env.root), tc.job_name(sid)))

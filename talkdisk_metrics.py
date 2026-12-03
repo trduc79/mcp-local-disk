@@ -1,4 +1,4 @@
-"""DEV side: audit and performance metrics in the local jobs DB (~/.talkdisk/jobs.db).
+"""DEV side: audit and performance metrics in the local jobs DB (<project>/.talkdisk/jobs.db).
 
 PROD never touches this database (SQLite is unsafe over the share). Instead PROD
 stamps timings into every result file, and DEV copies them in with sync():

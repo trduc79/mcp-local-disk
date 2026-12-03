@@ -1,7 +1,7 @@
 """DEV side: answer requests that PROD sends back through <root>/to_dev/.
 
 - kv_get / kv_set / kv_delete / kv_list are answered automatically from a
-  DEV-local SQLite store (default ~/.talkdisk/kv.db, env TALKDISK_KV_DB).
+  DEV-local SQLite store (default <project>/.talkdisk/kv.db, env TALKDISK_KV_DB).
 - ask requests wait for the AI / a person: list them and reply.
 
 The MCP server runs the automatic part in a background thread, so you only need
@@ -230,7 +230,7 @@ def reply(root, req_id, answer, decline=False, by="dev"):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", help="shared folder (or env %s)" % tc.ROOT_ENV)
-    ap.add_argument("--kv-db", help="local KV SQLite (or env %s, default ~/.talkdisk/kv.db)" % KV_ENV)
+    ap.add_argument("--kv-db", help="local KV SQLite (or env %s, default <project>/.talkdisk/kv.db)" % KV_ENV)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("serve"); p.add_argument("--interval", type=float, default=1.0)
     p = sub.add_parser("list"); p.add_argument("--job", type=int)

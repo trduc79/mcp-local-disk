@@ -15,6 +15,8 @@
 
     python dev_client.py schedule add "*/15 * * * *" file.exists 'path=D:\\landing\\*.csv' --days 7
     python dev_client.py schedule list | runs 43 | remove 43
+    python dev_client.py schedule disable 43 --for 12h     # or --until ISO; omit both = until enable
+    python dev_client.py schedule enable 43
 
 Arguments are key=value (values parsed as JSON when possible, else text), or
 --args '{"json": "object"}'. For powershell.run, -f FILE / -c CODE sets `script`.
@@ -25,6 +27,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -127,9 +130,94 @@ def schedule_add(root, cron, op, args=None, days=7, tz="local", timeout=600, not
 def schedule_remove(root, sid):
     try:
         os.remove(os.path.join(tc.schedules_dir(root), tc.job_name(sid)))
+        removed = True
+    except FileNotFoundError:
+        removed = False
+    try:
+        os.remove(os.path.join(tc.schedule_control_dir(root), tc.job_name(sid)))
+    except FileNotFoundError:
+        pass
+    return removed
+
+
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)\s*([smhdw])", re.I)
+_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+MAX_DISABLE_DAYS = 366
+
+
+def parse_duration(text):
+    """'30m', '1h', '12h', '3d', '1d12h', '1 week' -> timedelta. Bare numbers are not accepted."""
+    t = str(text).strip().lower().replace("hours", "h").replace("hour", "h").replace("days", "d") \
+        .replace("day", "d").replace("weeks", "w").replace("week", "w").replace("minutes", "m") \
+        .replace("minute", "m").replace("mins", "m").replace("min", "m")
+    parts = _DURATION_PART.findall(t)
+    if not parts or _DURATION_PART.sub("", t).strip(" ,") != "":
+        raise ValueError("bad duration %r; use e.g. 30m, 1h, 12h, 3d, 1d12h, 1w" % text)
+    delta = timedelta(seconds=sum(float(n) * _UNIT_SECONDS[u] for n, u in parts))
+    if delta <= timedelta(0):
+        raise ValueError("duration must be greater than zero")
+    if delta > timedelta(days=MAX_DISABLE_DAYS):
+        raise ValueError("duration is over %d days; omit it to disable until enabled" % MAX_DISABLE_DAYS)
+    return delta
+
+
+def _schedule_exists(root, sid):
+    return os.path.exists(os.path.join(tc.schedules_dir(root), tc.job_name(sid)))
+
+
+def schedule_disable(root, sid, duration=None, until=None, reason="", now=None):
+    """Pause a schedule. No duration/until = disabled until schedule_enable. Missed runs are NOT caught up.
+
+    duration: '1h', '12h', '3d', ...   until: ISO timestamp (no timezone = UTC). Give at most one.
+    """
+    if duration and until:
+        raise ValueError("give either duration or until, not both")
+    if not _schedule_exists(root, sid):
+        raise ValueError("schedule %s not found" % sid)
+    now = now or datetime.now(timezone.utc)
+    end = None
+    if duration:
+        end = now + parse_duration(duration)
+    elif until:
+        try:
+            end = datetime.fromisoformat(str(until))
+        except ValueError:
+            raise ValueError("bad until %r; use ISO format e.g. 2026-12-05T08:00:00Z" % until)
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        if end <= now:
+            raise ValueError("until is in the past")
+        if end - now > timedelta(days=MAX_DISABLE_DAYS):
+            raise ValueError("until is over %d days away; omit it to disable until enabled" % MAX_DISABLE_DAYS)
+    ctl = {"id": int(sid), "disabled": True, "until": end.isoformat(timespec="seconds") if end else None,
+           "set_at": now.isoformat(timespec="seconds"), "set_by": getpass.getuser(), "reason": reason or ""}
+    tc.ensure_layout(root)
+    tc.write_json_atomic(os.path.join(tc.schedule_control_dir(root), tc.job_name(sid)), ctl)
+    return ctl
+
+
+def schedule_enable(root, sid):
+    """Re-enable a paused schedule. Returns True if it had a pause switch."""
+    try:
+        os.remove(os.path.join(tc.schedule_control_dir(root), tc.job_name(sid)))
         return True
     except FileNotFoundError:
+        if not _schedule_exists(root, sid):
+            raise ValueError("schedule %s not found" % sid)
         return False
+
+
+def schedule_pause_info(root, sid, now=None):
+    """The active pause for a schedule as {'until': iso|None, 'set_at', 'set_by', 'reason'}, or None."""
+    try:
+        ctl = tc.read_json(os.path.join(tc.schedule_control_dir(root), tc.job_name(sid)))
+    except (FileNotFoundError, ValueError):
+        return None
+    if not ctl.get("disabled"):
+        return None
+    if ctl.get("until") and tc.parse_iso(ctl["until"]) <= (now or datetime.now(timezone.utc)):
+        return None  # timed pause has elapsed
+    return {k: ctl.get(k) for k in ("until", "set_at", "set_by", "reason")}
 
 
 def schedule_list(root):
@@ -160,6 +248,13 @@ def schedule_list(root):
                 item["hint"] = "a person on prod must run `python prod_agent.py approve %s`" % item["id"]
         except (FileNotFoundError, ValueError):
             item["status"] = "pending (prod agent has not picked it up yet)"
+        pause = schedule_pause_info(root, item["id"])
+        if pause:
+            item["disabled"] = True
+            item["disabled_until"] = pause["until"] or "until enabled"
+            if pause.get("reason"):
+                item["disabled_reason"] = pause["reason"]
+            item["next_run"] = None
         out.append(item)
     return out
 
@@ -242,6 +337,12 @@ def main():
     p.add_argument("--tz", choices=["local", "utc"], default="local")
     ssub.add_parser("list")
     p = ssub.add_parser("remove"); p.add_argument("id", type=int)
+    p = ssub.add_parser("disable", help="pause a schedule: for a while (--for 1h|12h|3d) or until enabled")
+    p.add_argument("id", type=int)
+    p.add_argument("--for", dest="duration", help="e.g. 30m, 1h, 12h, 3d, 1d12h")
+    p.add_argument("--until", help="ISO timestamp (no timezone = UTC)")
+    p.add_argument("--reason", default="")
+    p = ssub.add_parser("enable", help="resume a paused schedule"); p.add_argument("id", type=int)
     p = ssub.add_parser("runs"); p.add_argument("id", type=int); p.add_argument("--limit", type=int, default=5)
     a = ap.parse_args()
 
@@ -286,6 +387,10 @@ def main():
                 print(json.dumps(out))
             elif a.scmd == "list":
                 print(json.dumps(schedule_list(root), indent=2, ensure_ascii=False))
+            elif a.scmd == "disable":
+                print(json.dumps(schedule_disable(root, a.id, a.duration, a.until, a.reason)))
+            elif a.scmd == "enable":
+                print("enabled" if schedule_enable(root, a.id) else "was not disabled")
             elif a.scmd == "remove":
                 print("removed" if schedule_remove(root, a.id) else "not found")
             else:

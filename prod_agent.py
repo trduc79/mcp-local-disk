@@ -23,7 +23,8 @@ Schedules: DEV writes <root>/schedules/<id>.json (5-field cron). This agent fire
 them at matching minutes (prod local time, or UTC if tz="utc") until `until`.
 Schedules for approval-gated operations need one approval; editing the
 schedule's operation or arguments requires approval again. Missed minutes are
-skipped, not caught up. Run only ONE agent per shared folder.
+skipped, not caught up. DEV can pause a schedule (for a while, or until re-enabled)
+through schedules/control/<id>.json; no approval is needed to pause. Run only ONE agent per shared folder.
 
 Secrets live in the prod .env / environment and never in job files.
 """
@@ -428,6 +429,28 @@ class Agent:
                 if self.approvals.get_request(key):
                     self.approvals.archive(key)
 
+    def _sched_pause(self, sid):
+        """The active pause switch for a schedule (DEV writes schedules/control/<id>.json), or None.
+
+        Unreadable switch files fail safe: the schedule stays paused."""
+        path = os.path.join(tc.schedule_control_dir(self.root), tc.job_name(sid))
+        try:
+            ctl = tc.read_json(path)
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            return {"until": None, "by": "?", "reason": "unreadable control file"}
+        if not ctl.get("disabled"):
+            return None
+        until = ctl.get("until")
+        if until:
+            try:
+                if datetime.now(timezone.utc) >= tc.parse_iso(until):
+                    return None
+            except ValueError:
+                until = None
+        return {"until": until, "by": ctl.get("set_by"), "reason": ctl.get("reason", "")}
+
     def _sched_approved(self, sid, sched):
         """True if a gated schedule has a matching approval; registers a request if not."""
         key = "schedule-%d" % sid
@@ -471,6 +494,17 @@ class Agent:
                 self._sched_write(sid, state)
                 log(self.root, "SCHED EXPIRED id=%s" % sid)
             return
+        pause = self._sched_pause(sid)
+        if pause is not None:
+            if state.get("status") != "disabled" or state.get("disabled_until") != pause["until"]:
+                state.update(status="disabled", disabled_until=pause["until"], next_run=None)
+                self._sched_write(sid, state)
+                log(self.root, "SCHED DISABLED id=%s until=%s by=%s reason=%r" % (
+                    sid, pause["until"] or "enabled", pause["by"], pause["reason"]))
+            return
+        if state.get("status") == "disabled":
+            state.pop("disabled_until", None)
+            log(self.root, "SCHED RESUMED id=%s (missed runs are not caught up)" % sid)
         approval = None
         if self.gated(sched["op"]):
             ok, d = self._sched_approved(sid, sched)

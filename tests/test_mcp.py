@@ -76,5 +76,16 @@ def test_schedule_tools(env, server):
     assert lst[0]["cron"] == "0 9 * * MON-FRI" and lst[0]["op"] == "file.exists"
     err, r = server.tool("prod_schedule_add", cron="61 * * * *", op="file.exists", args={"path": "x"})
     assert err and "out of range" in r
-    err, r = server.tool("prod_schedule_remove", id=lst[0]["id"])
+    sid = lst[0]["id"]
+    err, r = server.tool("prod_schedule_disable", id=sid, duration="12h", reason="deploy")
+    assert not err and r["disabled_until"] != "until enabled"
+    err, lst = server.tool("prod_schedule_list")
+    assert lst[0]["disabled"] and lst[0]["disabled_reason"] == "deploy"
+    err, r = server.tool("prod_schedule_disable", id=sid, duration="soon")
+    assert err and "bad duration" in r
+    err, r = server.tool("prod_schedule_enable", id=sid)
+    assert not err and r["was_disabled"] is True
+    err, lst = server.tool("prod_schedule_list")
+    assert "disabled" not in lst[0]
+    err, r = server.tool("prod_schedule_remove", id=sid)
     assert r["removed"] is True

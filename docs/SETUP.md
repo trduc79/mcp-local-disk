@@ -126,7 +126,7 @@ python3 dev_client.py run file.exists 'path=D:\landing'
 There is no separate dev server to start. **The MCP server is started by the AI tool** (Claude Code or Copilot) when a session opens. While it runs, it also:
 
 - answers PROD's value-store (kv) requests, and
-- copies result timings into `~/.talkdisk/jobs.db` every 10 seconds.
+- copies result timings into `.talkdisk/jobs.db` every 10 seconds.
 
 When no AI session is open, but PROD scripts use the prod → dev channel, run the responder yourself:
 
@@ -149,7 +149,8 @@ The server is `mcp_server.py`. It uses stdio and only the standard library, and 
 | Variable | Value |
 |---|---|
 | `TALKDISK_ROOT` | the shared folder as DEV sees it (`/mnt/c/talkdisk`) |
-| `TALKDISK_DB` | the local audit/ID database (default `~/.talkdisk/jobs.db`) |
+| `TALKDISK_DATA_DIR` | optional: folder for the local SQLite DBs and logs (default `<project>/.talkdisk`, gitignored) |
+| `TALKDISK_DB` | optional: the audit/ID database file (default `<data dir>/jobs.db`) |
 
 ### 3.1 Claude Code (CLI and VS Code extension)
 
@@ -162,7 +163,7 @@ The repo already contains **`.mcp.json`**, which is project scope:
       "type": "stdio",
       "command": "python3",
       "args": ["/home/t/clone/mcp-talking-disk/mcp_server.py"],
-      "env": { "TALKDISK_ROOT": "/mnt/c/talkdisk", "TALKDISK_DB": "/home/t/.talkdisk/jobs.db" }
+      "env": { "TALKDISK_ROOT": "/mnt/c/talkdisk" }
     }
   }
 }
@@ -180,7 +181,7 @@ To use it from **any** folder, register it at user scope instead:
 
 ```bash
 claude mcp add talkdisk -s user \
-  -e TALKDISK_ROOT=/mnt/c/talkdisk -e TALKDISK_DB=$HOME/.talkdisk/jobs.db \
+  -e TALKDISK_ROOT=/mnt/c/talkdisk \
   -- python3 /home/t/clone/mcp-talking-disk/mcp_server.py
 ```
 
@@ -197,7 +198,7 @@ The repo contains **`.vscode/mcp.json`**. VS Code uses a top-level `servers` key
       "type": "stdio",
       "command": "python3",
       "args": ["/home/t/clone/mcp-talking-disk/mcp_server.py"],
-      "env": { "TALKDISK_ROOT": "/mnt/c/talkdisk", "TALKDISK_DB": "/home/t/.talkdisk/jobs.db" }
+      "env": { "TALKDISK_ROOT": "/mnt/c/talkdisk" }
     }
   }
 }
