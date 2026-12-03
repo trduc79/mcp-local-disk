@@ -17,12 +17,16 @@ Both see one folder: **DEV `C:\talkdisk`**, which WSL sees as `/mnt/c/talkdisk` 
 
 ### 1.1 One-time install
 
-1. Copy these files from the repo to a **local** folder on PROD, for example `C:\talkdisk-agent`:
+1. Copy these files from the repo to a **local** folder on PROD, for example `C:\talkdisk-agent`, keeping the `src` folder:
 
    ```
-   prod_agent.py  talkdisk_common.py  talkdisk_ops.py  talkdisk_sql.py
-   talkdisk_cron.py  talkdisk_prod.py  cleanup.py  start_prod_agent.cmd  .env.example
+   src\prod_agent.py  src\talkdisk_common.py  src\talkdisk_ops.py  src\talkdisk_sql.py
+   src\talkdisk_cron.py  src\talkdisk_prod.py  src\talkdisk_update.py  src\cleanup.py
+   pyproject.toml  uv.lock  start_prod_agent.cmd  .env.example
    ```
+
+   The code lives in `src\`; `.env`, `pyproject.toml`, `uv.lock` and the launcher stay in the project folder next to it.
+   Moving from the old flat layout: delete the old `*.py` files that sit next to `.env`, so nothing stale can be imported.
 
 2. Install Python 3.9 or later, then the packages:
 
@@ -54,10 +58,10 @@ Both see one folder: **DEV `C:\talkdisk`**, which WSL sees as `/mnt/c/talkdisk` 
 5. Check the setup:
 
    ```bat
-   python talkdisk_ops.py --list-ops
-   python talkdisk_sql.py --list-hosts
-   python talkdisk_sql.py --host <host> --format table "SELECT TOP 1 name FROM sys.tables"
-   python talkdisk_ops.py --op file.list --args "{\"path\": \"D:\\\\landing\"}"
+   python src/talkdisk_ops.py --list-ops
+   python src/talkdisk_sql.py --list-hosts
+   python src/talkdisk_sql.py --host <host> --format table "SELECT TOP 1 name FROM sys.tables"
+   python src/talkdisk_ops.py --op file.list --args "{\"path\": \"D:\\\\landing\"}"
    ```
 
 ### 1.2 Start the agent
@@ -97,9 +101,9 @@ In manual mode, PowerShell jobs and schedules wait for approval. In a second ter
 
 ```bat
 cd C:\talkdisk-agent
-python prod_agent.py approvals                     :: list waiting requests with the full script
-python prod_agent.py approve 42                    :: review, then type "approve"
-python prod_agent.py reject 42 --reason "why"
+python src/prod_agent.py approvals                     :: list waiting requests with the full script
+python src/prod_agent.py approve 42                    :: review, then type "approve"
+python src/prod_agent.py reject 42 --reason "why"
 ```
 
 Approvals live in `%USERPROFILE%\.talkdisk\approvals`, on PROD's disk only.
@@ -111,22 +115,22 @@ After a one-time manual setup, DEV can ship new code to PROD: DEV builds a **sig
 One-time setup (by hand, because the running agent does not have this yet):
 1. Generate a key: `python -c "import secrets; print(secrets.token_hex(32))"`. Put the **same** `TALKDISK_UPDATE_KEY=...` in the `.env` of DEV and PROD. Never put it on the shared folder, in git or in chat.
 2. Copy the current code, including the new `start_prod_agent.cmd`, to PROD. The launcher now restarts the agent when it exits with code 75.
-3. Install `uv` on PROD (`uv sync` is only needed when dependencies change). Defaults to `uv sync --frozen --extra data`; override with `TALKDISK_UV_SYNC_ARGS`. Start the agent with `start_prod_agent.cmd`; it uses `.venv\Scripts\python.exe` when that exists.
+3. Install `uv` on PROD (`uv sync` is only needed when dependencies change). Defaults to `uv sync --frozen --extra data --extra sql`; override with `TALKDISK_UV_SYNC_ARGS`. Start the agent with `start_prod_agent.cmd`; it uses `.venv\Scripts\python.exe` when that exists.
 
 Each update after that, on DEV:
 
 ```bash
-python3 dev_client.py update          # or the MCP tool prod_update
+python3 src/dev_client.py update          # or the MCP tool prod_update
 ```
 
-What PROD checks, and refuses on any failure: the HMAC signature of the manifest (constant-time), the SHA-256 of every file, that every file is on the fixed allowlist (`talkdisk_update.PACKAGE_FILES`, top level only), that the Python files compile, and that the package is not older than the installed one (`--force` overrides). On a failure nothing on PROD changes. If `uv sync` fails, the code is left untouched and `pyproject.toml`/`uv.lock` are put back. The job result is written before the restart; check `prod_status` for the new `agent_version`.
+What PROD checks, and refuses on any failure: the HMAC signature of the manifest (constant-time), the SHA-256 of every file, that every file is on the fixed allowlist (`talkdisk_update.PACKAGE_FILES`: the code in `src/`, plus `pyproject.toml`/`uv.lock` at the top), that the Python files compile, and that the package is not older than the installed one (`--force` overrides). On a failure nothing on PROD changes. If `uv sync` fails, the code is left untouched and `pyproject.toml`/`uv.lock` are put back. The job result is written before the restart; check `prod_status` for the new `agent_version`.
 
 Not in the package: `.env`, credentials, `start_prod_agent.cmd` (cmd.exe reads a running `.cmd` file as it goes, so replace the launcher by hand with the agent stopped), tests, DEV-only files. There is no rollback yet: a bad but valid package has to be fixed by shipping a new one, or by hand on PROD. Add `--approval-ops agent.update` to the agent's command line if you also want a person on PROD to approve every update.
 
 ### 1.4 Cleanup (hourly)
 
 ```bat
-schtasks /create /tn talkdisk-cleanup /sc hourly /it /tr "python C:\talkdisk-agent\cleanup.py --root \\tsclient\Z\talkdisk"
+schtasks /create /tn talkdisk-cleanup /sc hourly /it /tr "python C:\talkdisk-agent\src\cleanup.py --root \\tsclient\Z\talkdisk"
 ```
 
 This deletes job files and schedule run results older than 24h. Add `--dry-run` to preview what it would delete.
@@ -140,8 +144,8 @@ cd /home/t/clone/mcp-talking-disk
 uv sync                      # optional: creates .venv; dev side needs only the standard library
 export TALKDISK_ROOT=/mnt/c/talkdisk
 mkdir -p /mnt/c/talkdisk
-python3 dev_client.py status   # agent_alive should be true once PROD is running
-python3 dev_client.py run file.exists 'path=D:\landing'
+python3 src/dev_client.py status   # agent_alive should be true once PROD is running
+python3 src/dev_client.py run file.exists 'path=D:\landing'
 ```
 
 There is no separate dev server to start. **The MCP server is started by the AI tool** (Claude Code or Copilot) when a session opens. While it runs, it also:
@@ -152,13 +156,13 @@ There is no separate dev server to start. **The MCP server is started by the AI 
 When no AI session is open, but PROD scripts use the prod → dev channel, run the responder yourself:
 
 ```bash
-TALKDISK_ROOT=/mnt/c/talkdisk python3 dev_responder.py serve
+TALKDISK_ROOT=/mnt/c/talkdisk python3 src/dev_responder.py serve
 ```
 
 To keep the audit database complete when no AI session runs for days, sync from cron. Results on the share are deleted after 24h:
 
 ```bash
-( crontab -l 2>/dev/null; echo '*/30 * * * * TALKDISK_ROOT=/mnt/c/talkdisk python3 /home/t/clone/mcp-talking-disk/dev_client.py sync >/dev/null 2>&1' ) | crontab -
+( crontab -l 2>/dev/null; echo '*/30 * * * * TALKDISK_ROOT=/mnt/c/talkdisk python3 /home/t/clone/mcp-talking-disk/src/dev_client.py sync >/dev/null 2>&1' ) | crontab -
 ```
 
 ---
@@ -184,7 +188,7 @@ The repo already contains **`.mcp.json`**, which is project scope:
     "talkdisk": {
       "type": "stdio",
       "command": "python3",
-      "args": ["/home/t/clone/mcp-talking-disk/mcp_server.py"],
+      "args": ["/home/t/clone/mcp-talking-disk/src/mcp_server.py"],
       "env": { "TALKDISK_ROOT": "/mnt/c/talkdisk" }
     }
   }
@@ -204,7 +208,7 @@ To use it from **any** folder, register it at user scope instead:
 ```bash
 claude mcp add talkdisk -s user \
   -e TALKDISK_ROOT=/mnt/c/talkdisk \
-  -- python3 /home/t/clone/mcp-talking-disk/mcp_server.py
+  -- python3 /home/t/clone/mcp-talking-disk/src/mcp_server.py
 ```
 
 After changing `mcp_server.py`, restart the session or reconnect under `/mcp` so the new tools load.
@@ -219,7 +223,7 @@ The repo contains **`.vscode/mcp.json`**. VS Code uses a top-level `servers` key
     "talkdisk": {
       "type": "stdio",
       "command": "python3",
-      "args": ["/home/t/clone/mcp-talking-disk/mcp_server.py"],
+      "args": ["/home/t/clone/mcp-talking-disk/src/mcp_server.py"],
       "env": { "TALKDISK_ROOT": "/mnt/c/talkdisk" }
     }
   }
@@ -236,7 +240,7 @@ The repo contains **`.vscode/mcp.json`**. VS Code uses a top-level `servers` key
 "talkdisk": {
   "type": "stdio",
   "command": "wsl",
-  "args": ["-e", "env", "TALKDISK_ROOT=/mnt/c/talkdisk", "python3", "/home/t/clone/mcp-talking-disk/mcp_server.py"]
+  "args": ["-e", "env", "TALKDISK_ROOT=/mnt/c/talkdisk", "python3", "/home/t/clone/mcp-talking-disk/src/mcp_server.py"]
 }
 ```
 
@@ -245,7 +249,7 @@ The repo contains **`.vscode/mcp.json`**. VS Code uses a top-level `servers` key
 Copilot CLI does **not** read `.vscode/mcp.json`. It reads a project `.mcp.json` with the `mcpServers` key, which is the same file Claude Code uses. Start `copilot` in this folder and check with `/mcp`. To register it for the user (`~/.copilot/mcp-config.json`):
 
 ```bash
-copilot mcp add talkdisk -- python3 /home/t/clone/mcp-talking-disk/mcp_server.py
+copilot mcp add talkdisk -- python3 /home/t/clone/mcp-talking-disk/src/mcp_server.py
 ```
 
 Then set `TALKDISK_ROOT` in your shell profile, or add an `env` block for the server in `~/.copilot/mcp-config.json`.
@@ -275,7 +279,7 @@ Ask the AI to:
 | `config_error: az is not logged in` | Azure token expired | `az login --use-device-code` on PROD |
 | `rejected: ... outside the allowed folders` | Path not under `TALKDISK_FILE_ROOTS` | Add the folder to the `.env` (deliberately), or use an allowed path |
 | `rejected: storage account ... not in TALKDISK_BLOB_ACCOUNTS` | Account not allowlisted | Add it to the `.env` |
-| `awaiting_approval` forever | Nobody approved on PROD | `python prod_agent.py approvals` on PROD |
+| `awaiting_approval` forever | Nobody approved on PROD | `python src/prod_agent.py approvals` on PROD |
 | MCP tools missing in Claude | Server not approved, or session not restarted | `/mcp` → approve or reconnect |
 | MCP tools missing in Copilot | Server not started, or not in Agent mode | **MCP: List Servers** → Start; switch Chat to Agent |
 | `history` is missing timings | No sync before the 24h cleanup | Keep an AI session open, or add the DEV cron sync (section 2) |
@@ -283,4 +287,4 @@ Ask the AI to:
 Logs:
 - `C:\talkdisk\agent.log`: jobs, approvals and schedules.
 - `C:\talkdisk\to_dev\dev.log`: prod → dev requests.
-- Full per-job audit: `dev_client.py history --id N`.
+- Full per-job audit: `src/dev_client.py history --id N`.

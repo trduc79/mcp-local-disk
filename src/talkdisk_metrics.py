@@ -10,7 +10,7 @@ stamps timings into every result file, and DEV copies them in with sync():
   prod_requests   one row per PROD -> DEV request (ask / kv_*), with answer time
 
 sync() runs every few seconds inside the MCP server, after each result is read,
-and on demand (`dev_client.py sync`). Results are deleted from the share after a
+and on demand (`src/dev_client.py sync`). Results are deleted from the share after a
 day, so something must sync at least daily; the MCP server does while it runs.
 
 Clock note: created_at / result_seen_at use the DEV clock, prod timestamps the

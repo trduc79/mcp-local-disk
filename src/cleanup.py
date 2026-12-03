@@ -1,7 +1,7 @@
 """Delete bridge files older than a cutoff (default 24h). Run from a scheduler.
 
-    python cleanup.py --root \\\\tsclient\\Z\\talkdisk            # delete
-    python cleanup.py --root /mnt/c/talkdisk --dry-run           # just list
+    python src/cleanup.py --root \\\\tsclient\\Z\\talkdisk            # delete
+    python src/cleanup.py --root /mnt/c/talkdisk --dry-run           # just list
 
 Touches only:
   * jobs/<id>/ and to_dev/<id>/  whole id folders whose newest file is older than the cutoff

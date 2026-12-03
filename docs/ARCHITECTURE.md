@@ -220,7 +220,7 @@ Two more tables:
 
 **How the data gets there.**
 - PROD never opens the database. It stamps the times into the result files.
-- `talkdisk_metrics.sync()` copies them in. It runs every 10 s inside the MCP server, after each result is read, and through `dev_client.py sync`.
+- `talkdisk_metrics.sync()` copies them in. It runs every 10 s inside the MCP server, after each result is read, and through `src/dev_client.py sync`.
 - New columns are added automatically to existing databases.
 
 **Clock skew.**
@@ -229,8 +229,8 @@ Two more tables:
 - Accuracy is about ±1–2 s.
 
 **Reports.**
-- `dev_client.py stats` (or the `prod_stats` tool) shows, per operation: counts by status, success rate, and p50/p95 of queue wait, approval wait, run time and total time.
-- `dev_client.py history` (or `prod_history`) shows the audit rows.
+- `src/dev_client.py stats` (or the `prod_stats` tool) shows, per operation: counts by status, success rate, and p50/p95 of queue wait, approval wait, run time and total time.
+- `src/dev_client.py history` (or `prod_history`) shows the audit rows.
 
 ## 11. PROD → DEV channel
 
@@ -241,7 +241,7 @@ Two more tables:
 | `ask` | the AI (`dev_requests` / `dev_reply`) or a person (`dev_responder.py reply`) |
 | `kv_get`, `kv_set`, `kv_delete`, `kv_list` | the DEV responder automatically, from `kv.db` (JSON values, keys ≤ 256 characters, values ≤ 1 MB, `updated_by` recorded) |
 
-Catalog jobs can't run custom code, so today this channel is used from a **PROD shell** (`python talkdisk_prod.py ask "…"`), by people or by scripts they run there.
+Catalog jobs can't run custom code, so today this channel is used from a **PROD shell** (`python src/talkdisk_prod.py ask "…"`), by people or by scripts they run there.
 
 ## 12. MCP server
 

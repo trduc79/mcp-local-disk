@@ -2,8 +2,8 @@
 
 DEV builds a package, PROD verifies its signature and deploys it, then the agent restarts itself.
 
-    python talkdisk_update.py build                # DEV: write <root>/updates/<name>.zip (signed)
-    python talkdisk_update.py verify <file.zip>    # check a package without deploying it
+    python src/talkdisk_update.py build                # DEV: write <root>/updates/<name>.zip (signed)
+    python src/talkdisk_update.py verify <file.zip>    # check a package without deploying it
 
 The package is a zip with
     manifest.json   {"format", "created_at", "agent_version", "layout", "files": {name: sha256}}
@@ -22,6 +22,7 @@ PROD refuses, before touching any file:
     * a package older than the one installed (replay of an old signed package), unless force
     * Python files that do not compile
 Then it deploys, runs `uv sync` when pyproject.toml / uv.lock changed, and tells the agent to restart.
+Layout on both machines: <project>/src/*.py (code), <project>/pyproject.toml + uv.lock (dependencies), <project>/.env.
 start_prod_agent.cmd is deliberately NOT part of the package: cmd.exe reads a running .cmd file as it goes,
 so replacing it under a running loop can break the loop. Change the launcher by hand.
 """
@@ -43,7 +44,7 @@ import talkdisk_sql
 KEY_ENV = "TALKDISK_UPDATE_KEY"
 MIN_KEY_LEN = 32
 UV_ARGS_ENV = "TALKDISK_UV_SYNC_ARGS"
-DEFAULT_UV_ARGS = "--frozen --extra data"
+DEFAULT_UV_ARGS = "--frozen --extra data --extra sql"
 UPDATES = "updates"
 FORMAT = 1
 MANIFEST, SIGNATURE = "manifest.json", "manifest.sig"
@@ -59,6 +60,11 @@ PACKAGE_FILES = (
     "pyproject.toml", "uv.lock", ".python-version",
 )
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.zip$")
+
+
+def target(project_dir, name):
+    """Where a package file lives: dependency files in the project folder, code in <project>/src."""
+    return os.path.join(project_dir, name if name in DEPS_FILES else "src/" + name)
 
 
 class UpdateError(Exception):
@@ -100,24 +106,24 @@ def _sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _agent_version(src):
-    with open(os.path.join(src, "prod_agent.py"), encoding="utf-8") as fh:
+def _agent_version(project_dir):
+    with open(target(project_dir, "prod_agent.py"), encoding="utf-8") as fh:
         m = re.search(r'^AGENT_VERSION\s*=\s*"([^"]+)"', fh.read(), re.M)
     return m.group(1) if m else "unknown"
 
 
 # ------------------------------------------------------------------ DEV: build
 
-def build(src_dir, out_dir, key=None, created_at=None):
-    """Zip PACKAGE_FILES found in src_dir, sign them, write <out_dir>/talkdisk-<version>-<hash12>.zip.
+def build(project_dir, out_dir, key=None, created_at=None):
+    """Zip PACKAGE_FILES found in project_dir (code in src/, dependency files at the top), sign them, write <out_dir>/talkdisk-<version>-<hash12>.zip.
     Returns {path, name, sha256, files, ...}."""
     key = key or load_key()
     files = {}
     for name in PACKAGE_FILES:
-        path = os.path.join(src_dir, name)
+        path = target(project_dir, name)
         if not os.path.isfile(path):
             if name in ("prod_agent.py", "talkdisk_ops.py", "talkdisk_common.py"):
-                raise UpdateError("required file %s is missing in %s" % (name, src_dir))
+                raise UpdateError("required file %s is missing in %s" % (name, project_dir))
             continue
         with open(path, "rb") as fh:
             data = fh.read()
@@ -126,7 +132,7 @@ def build(src_dir, out_dir, key=None, created_at=None):
         files[name] = data
     layout = tc.LAYOUT_VERSION
     manifest = {"format": FORMAT, "created_at": created_at or tc.utcnow_iso(),
-                "agent_version": _agent_version(src_dir), "layout": layout,
+                "agent_version": _agent_version(project_dir), "layout": layout,
                 "files": {n: _sha256(d) for n, d in sorted(files.items())}}
     mbytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
     digest = _sha256(mbytes)[:12]
@@ -204,9 +210,9 @@ def read_verified(zip_path, key=None, expected_sha256=None):
     return manifest, files
 
 
-def installed_info(agent_dir):
+def installed_info(project_dir):
     try:
-        with open(os.path.join(agent_dir, INSTALLED), encoding="utf-8") as fh:
+        with open(os.path.join(project_dir, INSTALLED), encoding="utf-8") as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return None
@@ -232,13 +238,14 @@ def _read(path):
 
 
 def _write_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".new"
     with open(tmp, "wb") as fh:
         fh.write(data)
     os.replace(tmp, path)
 
 
-def _uv_sync(agent_dir, say):
+def _uv_sync(project_dir, say):
     uv = shutil.which("uv")
     if not uv:
         raise UpdateConfigError("pyproject.toml/uv.lock changed but `uv` is not on PATH on prod")
@@ -246,7 +253,7 @@ def _uv_sync(agent_dir, say):
     args = (os.environ.get(UV_ARGS_ENV) or DEFAULT_UV_ARGS).split()
     say("running: uv sync %s" % " ".join(args))
     try:
-        proc = subprocess.run([uv, "sync", *args], cwd=agent_dir, capture_output=True, text=True,
+        proc = subprocess.run([uv, "sync", *args], cwd=project_dir, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=900)
     except subprocess.TimeoutExpired:
         raise UpdateRuntimeError("uv sync timed out after 900s") from None
@@ -256,8 +263,8 @@ def _uv_sync(agent_dir, say):
     return {"exit_code": 0, "command": "uv sync " + " ".join(args), "output_tail": (proc.stderr or proc.stdout).strip()[-500:]}
 
 
-def deploy(zip_path, agent_dir, key=None, expected_sha256=None, force=False, say=None):
-    """Verify the package and install it into agent_dir. Returns a result dict; "restart": True tells the
+def deploy(zip_path, project_dir, key=None, expected_sha256=None, force=False, say=None):
+    """Verify the package and install it into project_dir. Returns a result dict; "restart": True tells the
     agent to exit with RESTART_EXIT_CODE once it has written the job result.
 
     Order: verify everything, compile in memory, then (only if dependencies changed) swap pyproject/uv.lock and
@@ -267,25 +274,25 @@ def deploy(zip_path, agent_dir, key=None, expected_sha256=None, force=False, say
     manifest, files = read_verified(zip_path, key, expected_sha256)
     say("signature and %d file hashes OK (agent %s built %s)" % (
         len(files), manifest.get("agent_version"), manifest["created_at"]))
-    cur = installed_info(agent_dir)
+    cur = installed_info(project_dir)
     if cur and not force and tc.parse_iso(manifest["created_at"]) < tc.parse_iso(cur["created_at"]):
         raise UpdateError("package (built %s) is older than the installed one (built %s): refused "
                           "(re-build, or pass force)" % (manifest["created_at"], cur["created_at"]))
     _compile_check(files)
     say("python files compile")
-    changed = [n for n, d in sorted(files.items()) if _read(os.path.join(agent_dir, n)) != d]
+    changed = [n for n, d in sorted(files.items()) if _read(target(project_dir, n)) != d]
     deps_changed = any(n in changed for n in DEPS_FILES)
     uv = None
     if deps_changed:
-        old = {n: _read(os.path.join(agent_dir, n)) for n in DEPS_FILES}
+        old = {n: _read(target(project_dir, n)) for n in DEPS_FILES}
         for n in DEPS_FILES:
             if n in files:
-                _write_atomic(os.path.join(agent_dir, n), files[n])
+                _write_atomic(target(project_dir, n), files[n])
         try:
-            uv = _uv_sync(agent_dir, say)
+            uv = _uv_sync(project_dir, say)
         except Exception:
             for n, data in old.items():  # the code was not touched; put the dependency files back too
-                path = os.path.join(agent_dir, n)
+                path = target(project_dir, n)
                 if data is None:
                     if os.path.exists(path):
                         os.remove(path)
@@ -294,9 +301,9 @@ def deploy(zip_path, agent_dir, key=None, expected_sha256=None, force=False, say
             raise
     for n in changed:
         if n not in DEPS_FILES:
-            _write_atomic(os.path.join(agent_dir, n), files[n])
+            _write_atomic(target(project_dir, n), files[n])
     say("replaced %d file(s): %s" % (len(changed), ", ".join(changed) or "none"))
-    with open(os.path.join(agent_dir, INSTALLED), "w", encoding="utf-8") as fh:
+    with open(os.path.join(project_dir, INSTALLED), "w", encoding="utf-8") as fh:
         json.dump({"created_at": manifest["created_at"], "agent_version": manifest.get("agent_version"),
                    "installed_at": tc.utcnow_iso(), "files": manifest["files"]}, fh, indent=2)
     return {"updated": True, "restart": True, "agent_version": manifest.get("agent_version"),
@@ -304,14 +311,14 @@ def deploy(zip_path, agent_dir, key=None, expected_sha256=None, force=False, say
             "restart_exit_code": RESTART_EXIT_CODE}
 
 
-def deploy_from_share(root, package, agent_dir, expected_sha256=None, force=False, say=None):
+def deploy_from_share(root, package, project_dir, expected_sha256=None, force=False, say=None):
     """`agent.update`: package is a file name inside <root>/updates (never a path)."""
     if not valid_package_name(package):
         raise UpdateError("package must be a plain file name like talkdisk-0.5.0-abc123def456.zip")
     path = os.path.join(updates_dir(root), package)
     if not os.path.isfile(path):
         raise UpdateError("package %s not found in the shared updates folder" % package)
-    return deploy(path, agent_dir, expected_sha256=expected_sha256, force=force, say=say)
+    return deploy(path, project_dir, expected_sha256=expected_sha256, force=force, say=say)
 
 
 # ------------------------------------------------------------------ CLI
@@ -321,13 +328,13 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("build", help="build and sign a package into <root>/updates")
     p.add_argument("--root", help="shared folder (or env %s)" % tc.ROOT_ENV)
-    p.add_argument("--src", default=os.path.dirname(os.path.abspath(__file__)))
+    p.add_argument("--project", default=tc.PROJECT_DIR, help="project folder (contains src/)")
     p = sub.add_parser("verify", help="verify a package (signature, hashes, compile) without deploying")
     p.add_argument("package")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "build":
-            out = build(a.src, updates_dir(tc.resolve_root(a.root)))
+            out = build(a.project, updates_dir(tc.resolve_root(a.root)))
             print(json.dumps({k: out[k] for k in ("path", "name", "sha256", "agent_version", "created_at")}, indent=2))
         else:
             manifest, files = read_verified(a.package)

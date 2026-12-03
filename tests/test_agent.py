@@ -9,7 +9,7 @@ import pytest
 import dev_client as dc
 import prod_agent as pa
 import talkdisk_common as tc
-from conftest import REPO, read_log
+from conftest import SRC, read_log
 
 
 def result(env, job_id, wait=20):
@@ -26,7 +26,7 @@ def write_raw_job(env, job_id, body):
 
 
 def approve_cli(env, *args):
-    return subprocess.run([sys.executable, os.path.join(REPO, "prod_agent.py"), "--approval-dir",
+    return subprocess.run([sys.executable, os.path.join(SRC, "prod_agent.py"), "--approval-dir",
                            env.approval_dir, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
@@ -275,7 +275,7 @@ def test_powershell_schedule_needs_approval_and_reapproval_on_edit(env, monkeypa
 
 
 def test_cli_schedule_add_rejects_bad_cron(env):
-    out = subprocess.run([sys.executable, os.path.join(REPO, "dev_client.py"), "schedule", "add", "@daily",
+    out = subprocess.run([sys.executable, os.path.join(SRC, "dev_client.py"), "schedule", "add", "@daily",
                           "file.exists", "path=%s" % env.files], capture_output=True, text=True)
     assert out.returncode == 2 and "5 fields" in out.stderr
 

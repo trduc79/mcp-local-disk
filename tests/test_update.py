@@ -13,7 +13,7 @@ import prod_agent as pa
 import talkdisk_common as tc
 import talkdisk_ops
 import talkdisk_update as tu
-from conftest import REPO
+from conftest import REPO, SRC
 from test_agent import make_agent, result
 
 KEY = "k" * 40
@@ -21,22 +21,29 @@ OTHER = "z" * 40
 
 
 def make_src(tmp_path, version="9.9.9", extra=None):
-    """A copy of the prod files, as DEV would build from."""
-    src = tmp_path / "src"
-    src.mkdir(exist_ok=True)
+    """A project folder like DEV's: code in src/, dependency files at the top."""
+    proj = tmp_path / "proj"
+    (proj / "src").mkdir(parents=True, exist_ok=True)
     for n in tu.PACKAGE_FILES:
-        if os.path.exists(os.path.join(REPO, n)):
-            shutil.copy(os.path.join(REPO, n), src / n)
-    code = (src / "prod_agent.py").read_text()
-    (src / "prod_agent.py").write_text(code.replace('AGENT_VERSION = "0.5.0"', 'AGENT_VERSION = "%s"' % version))
+        origin = os.path.join(REPO if n in tu.DEPS_FILES else SRC, n)
+        if os.path.exists(origin):
+            shutil.copy(origin, tu.target(str(proj), n))
+    agent = proj / "src" / "prod_agent.py"
+    agent.write_text(agent.read_text().replace('AGENT_VERSION = "0.5.0"', 'AGENT_VERSION = "%s"' % version))
     for n, text in (extra or {}).items():
-        (src / n).write_text(text)
-    return src
+        open(tu.target(str(proj), n), "w").write(text)
+    return proj
 
 
 def make_prod(tmp_path):
-    prod = tmp_path / "prodcode"
+    prod = tmp_path / "prodproj"
     prod.mkdir(exist_ok=True)
+    return prod
+
+
+def make_prod_with_src(tmp_path):
+    prod = make_prod(tmp_path)
+    (prod / "src").mkdir(exist_ok=True)
     return prod
 
 
@@ -67,7 +74,7 @@ def test_build_deploy_roundtrip(tmp_path, key):
     out = tu.deploy(pkg["path"], str(prod), expected_sha256=pkg["sha256"])
     assert out["restart"] is True and out["agent_version"] == "9.9.9" and out["uv_sync"]["exit_code"] == 0
     assert "prod_agent.py" in out["files_replaced"] and "talkdisk_ops.py" in out["files_replaced"]
-    assert (prod / "prod_agent.py").read_text().count('AGENT_VERSION = "9.9.9"') == 1
+    assert (prod / "src" / "prod_agent.py").read_text().count('AGENT_VERSION = "9.9.9"') == 1
     assert tu.installed_info(str(prod))["agent_version"] == "9.9.9"
     # same package again: nothing to replace
     again = tu.deploy(pkg["path"], str(prod))
@@ -150,14 +157,14 @@ def test_older_package_is_refused_unless_forced(tmp_path, key):
 
 
 def test_python_that_does_not_compile_is_refused_before_anything_changes(tmp_path, key):
-    prod = make_prod(tmp_path)
+    prod = make_prod_with_src(tmp_path)
     src = make_src(tmp_path)
-    (prod / "talkdisk_cron.py").write_text("old = 1\n")
-    (src / "talkdisk_cron.py").write_text("def broken(:\n")
+    (prod / "src" / "talkdisk_cron.py").write_text("old = 1\n")
+    (src / "src" / "talkdisk_cron.py").write_text("def broken(:\n")
     pkg = tu.build(str(src), str(tmp_path / "updates"))
     with pytest.raises(tu.UpdateError, match="does not compile"):
         tu.deploy(pkg["path"], str(prod))
-    assert (prod / "talkdisk_cron.py").read_text() == "old = 1\n" and not (prod / "prod_agent.py").exists()
+    assert (prod / "src" / "talkdisk_cron.py").read_text() == "old = 1\n" and not (prod / "src" / "prod_agent.py").exists()
 
 
 def fake_uv(tmp_path, monkeypatch, exit_code=0):
@@ -176,11 +183,11 @@ def test_uv_sync_runs_only_when_dependency_files_changed(tmp_path, key, monkeypa
     prod = make_prod(tmp_path)
     src = make_src(tmp_path, extra={"pyproject.toml": "[project]\nname='x'\n", "uv.lock": "v1\n"})
     out = tu.deploy(tu.build(str(src), str(tmp_path / "u1"))["path"], str(prod))
-    assert out["uv_sync"]["command"] == "uv sync --frozen --extra data"
+    assert out["uv_sync"]["command"] == "uv sync --frozen --extra data --extra sql"
     assert (prod / "uv.lock").read_text() == "v1\n"
-    assert log.read_text().strip() == "%s sync --frozen --extra data" % prod
+    assert log.read_text().strip() == "%s sync --frozen --extra data --extra sql" % prod
     # code-only change: no new uv call
-    (src / "talkdisk_cron.py").write_text((src / "talkdisk_cron.py").read_text() + "\n# tweak\n")
+    (src / "src" / "talkdisk_cron.py").write_text((src / "src" / "talkdisk_cron.py").read_text() + "\n# tweak\n")
     out = tu.deploy(tu.build(str(src), str(tmp_path / "u2"), created_at="2999-01-01T00:00:00+00:00")["path"], str(prod))
     assert out["uv_sync"] is None and len(log.read_text().strip().splitlines()) == 1
     # lock changed: uv again
@@ -191,14 +198,14 @@ def test_uv_sync_runs_only_when_dependency_files_changed(tmp_path, key, monkeypa
 
 def test_failed_uv_sync_leaves_code_and_dependency_files_untouched(tmp_path, key, monkeypatch):
     fake_uv(tmp_path, monkeypatch, exit_code=2)
-    prod = make_prod(tmp_path)
+    prod = make_prod_with_src(tmp_path)
     (prod / "uv.lock").write_text("old lock\n")
-    (prod / "talkdisk_cron.py").write_text("old = 1\n")
+    (prod / "src" / "talkdisk_cron.py").write_text("old = 1\n")
     src = make_src(tmp_path, extra={"uv.lock": "new lock\n"})
     with pytest.raises(tu.UpdateRuntimeError, match="uv sync failed"):
         tu.deploy(tu.build(str(src), str(tmp_path / "u"))["path"], str(prod))
     assert (prod / "uv.lock").read_text() == "old lock\n"
-    assert (prod / "talkdisk_cron.py").read_text() == "old = 1\n" and tu.installed_info(str(prod)) is None
+    assert (prod / "src" / "talkdisk_cron.py").read_text() == "old = 1\n" and tu.installed_info(str(prod)) is None
 
 
 def test_missing_uv_is_a_config_error_before_changes(tmp_path, key, monkeypatch):
@@ -207,7 +214,7 @@ def test_missing_uv_is_a_config_error_before_changes(tmp_path, key, monkeypatch)
     src = make_src(tmp_path, extra={"uv.lock": "new\n"})
     with pytest.raises(tu.UpdateConfigError, match="uv"):
         tu.deploy(tu.build(str(src), str(tmp_path / "u"))["path"], str(prod))
-    assert not (prod / "uv.lock").exists() and not (prod / "prod_agent.py").exists()
+    assert not (prod / "uv.lock").exists() and not (prod / "src" / "prod_agent.py").exists()
 
 
 def test_missing_key_is_a_config_error(tmp_path, monkeypatch):
@@ -243,19 +250,20 @@ def test_agent_update_job_deploys_and_requests_restart(env, key, tmp_path):
     live = make_prod(tmp_path)
     for n in ("talkdisk_ops.py", "talkdisk_common.py", "talkdisk_sql.py", "talkdisk_update.py", "talkdisk_cron.py",
               "talkdisk_metrics.py", "talkdisk_prod.py"):
-        shutil.copy(os.path.join(REPO, n), live / n)
+        (live / "src").mkdir(exist_ok=True)
+        shutil.copy(os.path.join(SRC, n), live / "src" / n)
     pkg = tu.build(str(make_src(tmp_path, "7.7.7")), tu.updates_dir(env.root))
     import subprocess
     job = {"op": "agent.update", "args": {"package": pkg["name"], "sha256": pkg["sha256"], "force": False}}
     jf = tmp_path / "job.json"
     jf.write_text(json.dumps(job))
     envv = dict(os.environ, TALKDISK_ROOT=env.root)
-    proc = subprocess.run([sys.executable, str(live / "talkdisk_ops.py"), "--job", str(jf)], capture_output=True,
+    proc = subprocess.run([sys.executable, str(live / "src" / "talkdisk_ops.py"), "--job", str(jf)], capture_output=True,
                           text=True, env=envv, cwd=str(tmp_path))
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert data["restart"] is True and data["agent_version"] == "7.7.7"
-    assert 'AGENT_VERSION = "7.7.7"' in (live / "prod_agent.py").read_text()
+    assert 'AGENT_VERSION = "7.7.7"' in (live / "src" / "prod_agent.py").read_text()
 
 
 def test_agent_exits_with_restart_code_after_a_successful_update(env, key, tmp_path, monkeypatch):

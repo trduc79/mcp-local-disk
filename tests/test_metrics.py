@@ -13,7 +13,7 @@ import prod_agent as pa
 import talkdisk_common as tc
 import talkdisk_metrics as tm
 import talkdisk_prod as tp
-from conftest import REPO
+from conftest import SRC
 
 
 def row(job_id):
@@ -51,7 +51,7 @@ def test_approval_timing_recorded(env, agent):
     while not dc.job_state(env.root, j).startswith("awaiting_approval"):
         time.sleep(0.1)
     time.sleep(1.2)  # a measurable approval wait
-    out = subprocess.run([sys.executable, os.path.join(REPO, "prod_agent.py"), "--approval-dir", env.approval_dir,
+    out = subprocess.run([sys.executable, os.path.join(SRC, "prod_agent.py"), "--approval-dir", env.approval_dir,
                           "approve", str(j), "--yes"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     assert out.returncode == 0, out.stderr
     assert dc.get_result(env.root, j, wait=20, poll=0.1)["status"] == "ok"
@@ -137,8 +137,8 @@ def test_cli_history_and_stats(env, agent):
     agent()
     j = dc.submit(env.root, "file.exists", {"path": str(env.files)})
     dc.get_result(env.root, j, wait=20, poll=0.1)
-    out = subprocess.run([sys.executable, os.path.join(REPO, "dev_client.py"), "stats"], capture_output=True, text=True)
+    out = subprocess.run([sys.executable, os.path.join(SRC, "dev_client.py"), "stats"], capture_output=True, text=True)
     assert out.returncode == 0 and '"file.exists"' in out.stdout
-    out = subprocess.run([sys.executable, os.path.join(REPO, "dev_client.py"), "history", "--id", str(j)],
+    out = subprocess.run([sys.executable, os.path.join(SRC, "dev_client.py"), "history", "--id", str(j)],
                          capture_output=True, text=True)
     assert '"picked_up_at"' in out.stdout and '"status": "ok"' in out.stdout

@@ -109,7 +109,7 @@ def test_default_data_dir_is_project_local_and_gitignored(monkeypatch):
     for v in ("TALKDISK_DATA_DIR", "TALKDISK_DB", "TALKDISK_KV_DB"):
         monkeypatch.delenv(v, raising=False)
     assert tc.resolve_db() == os.path.join(tc.DEFAULT_DATA_DIR, "jobs.db")
-    assert tc.DEFAULT_DATA_DIR.startswith(os.path.dirname(os.path.abspath(tdb.__file__)))
+    assert tc.DEFAULT_DATA_DIR.startswith(os.path.dirname(os.path.dirname(os.path.abspath(tdb.__file__))))
     assert subprocess.run(["git", "check-ignore", "-q", tc.resolve_db()], cwd=os.path.dirname(tc.DEFAULT_DATA_DIR)).returncode == 0
     monkeypatch.setenv("TALKDISK_DATA_DIR", "/tmp/x")
     assert tc.resolve_db(default="kv.db") == "/tmp/x/kv.db"

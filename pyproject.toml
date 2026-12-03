@@ -7,6 +7,11 @@ requires-python = ">=3.9"
 dependencies = []
 
 [project.optional-dependencies]
+# sql.select (talkdisk_sql). Also needs the Microsoft "ODBC Driver 18 for SQL Server" installed on the machine.
+sql = [
+    "pyodbc>=5.0",
+]
+# blob.parquet (pyarrow) and delta.head (deltalake)
 data = [
     "deltalake>=1.2.1",
     "pyarrow>=21.0.0",

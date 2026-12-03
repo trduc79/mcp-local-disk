@@ -6,9 +6,9 @@
 
 CLI (also used by prod_agent for `sql` jobs):
 
-    python talkdisk_sql.py --host sqlprod01 --database Reporting "SELECT TOP 5 * FROM dbo.Foo"
-    python talkdisk_sql.py --check "DELETE FROM dbo.Foo"     # validate only, no connection
-    python talkdisk_sql.py --list-hosts                       # hosts with credentials configured
+    python src/talkdisk_sql.py --host sqlprod01 --database Reporting "SELECT TOP 5 * FROM dbo.Foo"
+    python src/talkdisk_sql.py --check "DELETE FROM dbo.Foo"     # validate only, no connection
+    python src/talkdisk_sql.py --list-hosts                       # hosts with credentials configured
 
 Credentials come from environment variables, loaded automatically from a .env
 file (TALKDISK_ENV_FILE, else .env next to this file, else .env in the current
@@ -78,6 +78,7 @@ def load_env_file(path=None, override=False):
     """
     candidates = [path] if path else [
         os.environ.get("TALKDISK_ENV_FILE"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"),  # <project>/.env
         os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"),
         os.path.join(os.getcwd(), ".env"),
     ]

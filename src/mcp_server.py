@@ -262,7 +262,7 @@ def _wait_for_job(root, job_id, wait, log_lines=None):
             return _dump(res), res.get("status") not in ("ok", "not_met")
         if tc.chan_state(tc.jobs_dir(root), job_id) == "awaiting_approval":
             return _dump(live({"id": job_id, "state": "awaiting_approval",
-                               "hint": "a person on prod must run `python prod_agent.py approve %d`; "
+                               "hint": "a person on prod must run `python src/prod_agent.py approve %d`; "
                                        "then call prod_result(id=%d, wait=...)" % (job_id, job_id)})), False
         asks = dr.list_asks(root, job_id)
         if asks:
@@ -316,7 +316,7 @@ def call_tool(name, args):
                               note=args.get("note") or "mcp:schedule")
         out = {"id": sid, "state": "registered; prod agent picks it up within seconds"}
         if talkdisk_ops.needs_approval(args["op"]):
-            out["hint"] = "needs approval on prod: python prod_agent.py approve %d" % sid
+            out["hint"] = "needs approval on prod: python src/prod_agent.py approve %d" % sid
         return _dump(out), False
     if name == "prod_schedule_disable":
         ctl = dc.schedule_disable(root, int(args["id"]), args.get("duration"), args.get("until"),

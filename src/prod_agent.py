@@ -1,13 +1,13 @@
 """PROD side: run catalog operations and cron schedules requested by DEV.
 
 Only the operations in talkdisk_ops.OPS are accepted (sql.select, file.*, blob.*,
-delta.*, powershell.run). Run `python talkdisk_ops.py --list-ops` to see them.
+delta.*, powershell.run). Run `python src/talkdisk_ops.py --list-ops` to see them.
 
 Start the agent (in the RDP session that has \\\\tsclient\\Z mapped):
 
-    python prod_agent.py --root \\\\tsclient\\Z\\talkdisk
-    python prod_agent.py --root ... --allow "sql.*,file.*,blob.list,blob.show"   # narrower
-    python prod_agent.py --root ... --approval off      # no human approval (not recommended)
+    python src/prod_agent.py --root \\\\tsclient\\Z\\talkdisk
+    python src/prod_agent.py --root ... --allow "sql.*,file.*,blob.list,blob.show"   # narrower
+    python src/prod_agent.py --root ... --approval off      # no human approval (not recommended)
 
 Human approval (default --approval manual): operations flagged for approval
 (powershell.run, plus anything matching --approval-ops) wait until a person on
@@ -15,9 +15,9 @@ PROD approves them. The decision and the exact approved content are stored on
 PROD's local disk (--approval-dir), never on the shared folder, so DEV cannot
 approve its own request or swap the script after approval.
 
-    python prod_agent.py approvals             # list waiting requests
-    python prod_agent.py approve 42            # shows the script, asks to confirm
-    python prod_agent.py reject 42 --reason "not needed"
+    python src/prod_agent.py approvals             # list waiting requests
+    python src/prod_agent.py approve 42            # shows the script, asks to confirm
+    python src/prod_agent.py reject 42 --reason "not needed"
 
 Schedules: DEV writes <root>/schedules/<id>.json (5-field cron). This agent fires
 them at matching minutes (prod local time, or UTC if tz="utc") until `until`.
@@ -638,7 +638,7 @@ class Agent:
                 out["running_for_sec"] = round((datetime.now(timezone.utc) - tc.parse_iso(started)).total_seconds())
                 out["is_current"] = bool(cur and cur.get("id") == jid)
             elif st == "awaiting_approval":
-                out["hint"] = "a person on prod must run `python prod_agent.py approve %d`" % jid
+                out["hint"] = "a person on prod must run `python src/prod_agent.py approve %d`" % jid
             elif st == "finished":
                 out["finish_code"] = tc.read_finished(folder)
                 try:
@@ -687,7 +687,7 @@ class Agent:
                 with self._lock:
                     self._runs.pop(jid, None)
                     tc.write_state(self.jobs, jid, "awaiting_approval", picked_up_at=picked)
-                tc.log_line(tc.id_dir(self.jobs, jid), "WAITING for approval on prod (python prod_agent.py approve %d)" % jid)
+                tc.log_line(tc.id_dir(self.jobs, jid), "WAITING for approval on prod (python src/prod_agent.py approve %d)" % jid)
                 log(self.root, "APPROVAL NEEDED id=%s op=%s %s by=%s note=%r" % (
                     jid, op, describe(op, args), job.get("submitted_by"), job.get("note", "")))
                 return

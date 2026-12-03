@@ -6,7 +6,7 @@ REM Extra arguments are passed through, e.g.:  start_prod_agent.cmd --allow "sql
 setlocal
 cd /d "%~dp0"
 if not exist ".env" (
-  echo [talkdisk] .env not found next to prod_agent.py - copy .env.example to .env and fill it in.
+  echo [talkdisk] .env not found next to src\prod_agent.py (in the project folder) - copy .env.example to .env and fill it in.
   exit /b 1
 )
 REM Shared folder: environment variable > TALKDISK_ROOT in .env > RDP default.
@@ -22,7 +22,7 @@ set "PY=python"
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 echo [talkdisk] agent starting, shared folder %TALKDISK_ROOT%
 :run
-"%PY%" prod_agent.py --root "%TALKDISK_ROOT%" %*
+"%PY%" src\prod_agent.py --root "%TALKDISK_ROOT%" %*
 set "RC=%ERRORLEVEL%"
 REM Exit code 75 = the agent deployed a signed update (agent.update) and asks to be started again.
 REM Keep this loop small and stable: cmd.exe reads a running .cmd file as it goes, so this launcher is

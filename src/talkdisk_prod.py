@@ -11,10 +11,10 @@ for every job, so this import just works inside a job):
 
 or from a PROD shell:
 
-    python talkdisk_prod.py ask "Is it OK to restart the cluster?"
-    python talkdisk_prod.py kv-get etl.last_run
-    python talkdisk_prod.py kv-set etl.last_run '{"rows": 1234}'
-    python talkdisk_prod.py kv-list etl.
+    python src/talkdisk_prod.py ask "Is it OK to restart the cluster?"
+    python src/talkdisk_prod.py kv-get etl.last_run
+    python src/talkdisk_prod.py kv-set etl.last_run '{"rows": 1234}'
+    python src/talkdisk_prod.py kv-list etl.
 
 `ask` requests are answered by the AI / person on DEV (MCP tool dev_reply).
 `kv_*` requests are answered automatically by the DEV responder from a

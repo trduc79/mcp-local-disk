@@ -8,8 +8,9 @@ import time
 import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(REPO, "src")
 FAKEBIN = os.path.join(REPO, "tests", "fakebin")
-sys.path.insert(0, REPO)
+sys.path.insert(0, SRC)
 
 import talkdisk_sql  # noqa: E402
 
@@ -54,7 +55,7 @@ class AgentProc:
     def __init__(self, env, *extra):
         self.env = env
         self.proc = subprocess.Popen(
-            [sys.executable, os.path.join(REPO, "prod_agent.py"), "--interval", "0.2",
+            [sys.executable, os.path.join(SRC, "prod_agent.py"), "--interval", "0.2",
              "--approval-dir", env.approval_dir, *extra],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ))
         deadline = time.time() + 10

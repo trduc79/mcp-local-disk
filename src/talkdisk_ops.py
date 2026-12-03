@@ -21,10 +21,10 @@
 
 Both sides import this module: DEV validates arguments before submitting, PROD
 validates again and executes. Run on prod by the agent as:
-    python talkdisk_ops.py --job job.json
+    python src/talkdisk_ops.py --job job.json
 Manual use on prod:
-    python talkdisk_ops.py --op file.list --args '{"path": "D:\\\\landing"}'
-    python talkdisk_ops.py --list-ops
+    python src/talkdisk_ops.py --op file.list --args '{"path": "D:\\\\landing"}'
+    python src/talkdisk_ops.py --list-ops
 
 Guard rails, configured in the prod .env (same file as the SQL credentials):
     TALKDISK_FILE_ROOTS=D:\\landing;E:\\exports    file.* only inside these folders
@@ -872,9 +872,8 @@ def op_powershell_run(a):
 
 
 def op_agent_update(a):
-    agent_dir = os.path.dirname(os.path.abspath(__file__))
     try:
-        return talkdisk_update.deploy_from_share(tc.resolve_root(None), a["package"], agent_dir,
+        return talkdisk_update.deploy_from_share(tc.resolve_root(None), a["package"], tc.PROJECT_DIR,
                                                  a.get("sha256"), a.get("force"), say=progress)
     except talkdisk_update.UpdateError as exc:
         raise OpRejected(str(exc)) from None

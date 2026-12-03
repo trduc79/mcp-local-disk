@@ -42,16 +42,16 @@ Requires Python 3.9 or later. The core uses only the standard library. Optional 
 | `powershell.run` | Run a PowerShell script | **Needs human approval on PROD** (default `--approval manual`) |
 | `agent.update` | Deploy a code package from `<root>/updates`, run `uv sync` if dependencies changed, restart the agent | **HMAC signature** (`TALKDISK_UPDATE_KEY`) and per-file hashes; fixed file allowlist; never schedulable. See [Updating PROD](docs/SETUP.md#15-updating-prod-signed-packages) |
 
-Run `python talkdisk_ops.py --list-ops` to print the catalog with its arguments. Arguments are validated on DEV before anything is written, and again on PROD before anything runs. Any other job, including the old free-form `python`/`cmd` jobs or a hand-edited file, comes back `rejected`.
+Run `python src/talkdisk_ops.py --list-ops` to print the catalog with its arguments. Arguments are validated on DEV before anything is written, and again on PROD before anything runs. Any other job, including the old free-form `python`/`cmd` jobs or a hand-edited file, comes back `rejected`.
 
 ## Human approval (PowerShell)
 
 With `--approval manual` (the default), approval-gated operations wait (state `awaiting_approval`) until a person on PROD acts:
 
 ```bat
-python prod_agent.py approvals            :: shows each waiting request, including the full script
-python prod_agent.py approve 42           :: asks you to type "approve"
-python prod_agent.py reject 42 --reason "not needed"
+python src/prod_agent.py approvals            :: shows each waiting request, including the full script
+python src/prod_agent.py approve 42           :: asks you to type "approve"
+python src/prod_agent.py reject 42 --reason "not needed"
 ```
 
 - **The decision lives only on PROD.** The decision, and the exact content that was approved, are stored on PROD's **local disk** (`~/.talkdisk/approvals`). Nothing in the shared folder can approve a request.
@@ -65,11 +65,11 @@ python prod_agent.py reject 42 --reason "not needed"
 The AI or a developer defines a schedule on DEV. The PROD agent runs it.
 
 ```bash
-python3 dev_client.py schedule add "*/15 * * * *" file.exists 'path=D:\landing\*.csv' --days 7
-python3 dev_client.py schedule add "0 7 * * MON-FRI" sql.select host=reporting "query=SELECT COUNT(*) FROM dbo.Txs" --tz utc
-python3 dev_client.py schedule list            # status, next run, last result
-python3 dev_client.py schedule runs 43         # latest results
-python3 dev_client.py schedule remove 43
+python3 src/dev_client.py schedule add "*/15 * * * *" file.exists 'path=D:\landing\*.csv' --days 7
+python3 src/dev_client.py schedule add "0 7 * * MON-FRI" sql.select host=reporting "query=SELECT COUNT(*) FROM dbo.Txs" --tz utc
+python3 src/dev_client.py schedule list            # status, next run, last result
+python3 src/dev_client.py schedule runs 43         # latest results
+python3 src/dev_client.py schedule remove 43
 ```
 
 - **Expressions:** only standard 5-field cron (`minute hour day-of-month month day-of-week`). Ranges, steps, lists and names work; `@daily`, seconds fields, `L`, `W` and `?` are rejected.
@@ -91,9 +91,9 @@ Every job is recorded in DEV's local SQLite database (`.talkdisk/jobs.db` in the
 PROD never opens this database. It stamps the timings into each result file, and DEV copies them in (a "sync"). The MCP server syncs every 10 seconds; you can also run it by hand:
 
 ```bash
-python3 dev_client.py history --limit 20        # or --id 42 for one full audit row
-python3 dev_client.py stats --since 2026-12-01  # per op: statuses, success rate, p50/p95 timings
-python3 dev_client.py sync
+python3 src/dev_client.py history --limit 20        # or --id 42 for one full audit row
+python3 src/dev_client.py stats --since 2026-12-01  # per op: statuses, success rate, p50/p95 timings
+python3 src/dev_client.py sync
 ```
 
 Results are deleted from the share after 1 day, so something must sync at least daily. The MCP server does this whenever a Claude Code session is open.
@@ -102,7 +102,7 @@ Results are deleted from the share after 1 day, so something must sync at least 
 
 **PROD** (in the RDP session where `\\tsclient\Z` is mapped):
 
-1. Copy `talkdisk_common.py`, `talkdisk_ops.py`, `talkdisk_sql.py`, `talkdisk_cron.py`, `prod_agent.py`, `talkdisk_prod.py` and `cleanup.py` to a local folder, for example `C:\talkdisk-agent`.
+1. Copy the `src` folder (with `prod_agent.py`, `talkdisk_*.py` and `cleanup.py`), `pyproject.toml`, `uv.lock` and `start_prod_agent.cmd` to a local folder, for example `C:\talkdisk-agent`.
 2. Copy `.env.example` to `C:\talkdisk-agent\.env` and fill it in: SQL credentials per host, `TALKDISK_FILE_ROOTS`, `TALKDISK_BLOB_ACCOUNTS`. Never place it on the share.
 3. Install the packages and log in:
 
@@ -113,22 +113,22 @@ Results are deleted from the share after 1 day, so something must sync at least 
 4. Start the agent:
 
    ```bat
-   python C:\talkdisk-agent\prod_agent.py --root \\tsclient\Z\talkdisk
+   python C:\talkdisk-agent\src\prod_agent.py --root \\tsclient\Z\talkdisk
    ```
 5. Schedule cleanup hourly:
 
    ```bat
-   schtasks /create /tn talkdisk-cleanup /sc hourly /tr "python C:\talkdisk-agent\cleanup.py --root \\tsclient\Z\talkdisk"
+   schtasks /create /tn talkdisk-cleanup /sc hourly /tr "python C:\talkdisk-agent\src\cleanup.py --root \\tsclient\Z\talkdisk"
    ```
 
 **DEV:**
 
 ```bash
 export TALKDISK_ROOT=/mnt/c/talkdisk
-python3 dev_client.py status
-python3 dev_client.py run sql.select host=reporting "query=SELECT TOP 5 name FROM sys.tables"
-python3 dev_client.py run blob.show account=mystorageacct container=raw name=2026/12/03/txs.parquet
-python3 dev_client.py run powershell.run -f restart.ps1 --note "restart ingestion service"
+python3 src/dev_client.py status
+python3 src/dev_client.py run sql.select host=reporting "query=SELECT TOP 5 name FROM sys.tables"
+python3 src/dev_client.py run blob.show account=mystorageacct container=raw name=2026/12/03/txs.parquet
+python3 src/dev_client.py run powershell.run -f restart.ps1 --note "restart ingestion service"
 ```
 
 ### MCP tools for the AI harness
@@ -146,7 +146,7 @@ Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.
 | `prod_blob` | `list` / `show` / `exists` / `wait` / `break_lease` / `head` / `read` / `parquet`. Give a blob `url` (`https://<account>.blob.core.windows.net/<container>/<blob>`) or `account` + `container` + `name`; with neither account nor url, prod's default account is used. The account must always be in `TALKDISK_BLOB_ACCOUNTS` |
 | `prod_delta` | `info` / `head` |
 | `prod_powershell` | script; returns `awaiting_approval` until a person on prod approves |
-| `prod_update` | build and sign a code package, have prod verify, deploy, `uv sync` and restart (`dev_client.py update` does the same) |
+| `prod_update` | build and sign a code package, have prod verify, deploy, `uv sync` and restart (`src/dev_client.py update` does the same) |
 | `prod_result`, `prod_status` | fetch a result (a task that is still running returns its live `log_tail`; a failed one returns `finish_code` and the last log lines); is the agent alive |
 | `prod_ping` | `pong` from the prod agent (what it runs, queue lengths), or its own status for a task `id`; answered even while a long job runs |
 | `prod_queue` | promote a waiting task to the **priority** queue or demote it to **normal** (priority first; a waiting normal task runs after every 5 priority tasks). Any `prod_*` call also takes `queue` |
@@ -163,12 +163,12 @@ Each call blocks for at most 240 seconds. After that it returns the job ID, and 
 From a PROD shell (or a script a person runs there):
 
 ```bat
-python talkdisk_prod.py ask "Is it OK to restart the cluster?"
-python talkdisk_prod.py kv-get etl.last_run
-python talkdisk_prod.py kv-set etl.last_run "{\"rows\": 1234}"
+python src/talkdisk_prod.py ask "Is it OK to restart the cluster?"
+python src/talkdisk_prod.py kv-get etl.last_run
+python src/talkdisk_prod.py kv-set etl.last_run "{\"rows\": 1234}"
 ```
 
-`ask` is answered by the AI or a person on DEV (`dev_reply`). `kv_*` requests are answered automatically from `.talkdisk/kv.db` on DEV while the MCP server (or `python3 dev_responder.py serve`) runs.
+`ask` is answered by the AI or a person on DEV (`dev_reply`). `kv_*` requests are answered automatically from `.talkdisk/kv.db` on DEV while the MCP server (or `python3 src/dev_responder.py serve`) runs.
 
 ## Behaviour
 
@@ -194,6 +194,6 @@ python talkdisk_prod.py kv-set etl.last_run "{\"rows\": 1234}"
 ## Tests
 
 ```bash
-uv sync --extra data
+uv sync --extra data --extra sql
 uv run pytest            # 141 tests; stand-in az and pwsh in tests/fakebin
 ```

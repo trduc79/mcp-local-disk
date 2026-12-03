@@ -7,11 +7,11 @@
 The MCP server runs the automatic part in a background thread, so you only need
 `serve` when the MCP server is not running:
 
-    python dev_responder.py serve                 # loop, answers kv requests
-    python dev_responder.py list                  # pending questions from prod
-    python dev_responder.py reply 7 "use Nov 1-30"
-    python dev_responder.py reply 7 "not allowed" --decline
-    python dev_responder.py kv-list               # inspect the store locally
+    python src/dev_responder.py serve                 # loop, answers kv requests
+    python src/dev_responder.py list                  # pending questions from prod
+    python src/dev_responder.py reply 7 "use Nov 1-30"
+    python src/dev_responder.py reply 7 "not allowed" --decline
+    python src/dev_responder.py kv-list               # inspect the store locally
 """
 
 import argparse

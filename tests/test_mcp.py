@@ -5,12 +5,12 @@ import sys
 
 import pytest
 
-from conftest import REPO
+from conftest import SRC
 
 
 class Server:
     def __init__(self):
-        self.p = subprocess.Popen([sys.executable, os.path.join(REPO, "mcp_server.py")], stdin=subprocess.PIPE,
+        self.p = subprocess.Popen([sys.executable, os.path.join(SRC, "mcp_server.py")], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True, env=dict(os.environ))
         self.n = 0
         self.call("initialize", {"protocolVersion": "2025-06-18"})

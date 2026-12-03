@@ -1,22 +1,22 @@
 """DEV side: request catalog operations and cron schedules from PROD.
 
     export TALKDISK_ROOT=/mnt/c/talkdisk
-    python dev_client.py ops                                   # the catalog
+    python src/dev_client.py ops                                   # the catalog
 
-    python dev_client.py run sql.select host=sqlprod01 database=Reporting "query=SELECT TOP 5 * FROM dbo.Txs"
-    python dev_client.py run file.list 'path=D:\\landing' pattern=*.csv
-    python dev_client.py run file.wait 'path=D:\\landing\\done.flag' timeout_sec=900
-    python dev_client.py run blob.show account=myacct container=raw name=2026/12/03/txs.parquet
-    python dev_client.py run blob.parquet account=myacct container=raw name=x.parquet rows=10
-    python dev_client.py run powershell.run -f script.ps1      # waits for approval on prod
-    python dev_client.py submit blob.list account=myacct container=raw prefix=2026/  # no wait
-    python dev_client.py result 42 --wait 60
-    python dev_client.py status
+    python src/dev_client.py run sql.select host=sqlprod01 database=Reporting "query=SELECT TOP 5 * FROM dbo.Txs"
+    python src/dev_client.py run file.list 'path=D:\\landing' pattern=*.csv
+    python src/dev_client.py run file.wait 'path=D:\\landing\\done.flag' timeout_sec=900
+    python src/dev_client.py run blob.show account=myacct container=raw name=2026/12/03/txs.parquet
+    python src/dev_client.py run blob.parquet account=myacct container=raw name=x.parquet rows=10
+    python src/dev_client.py run powershell.run -f script.ps1      # waits for approval on prod
+    python src/dev_client.py submit blob.list account=myacct container=raw prefix=2026/  # no wait
+    python src/dev_client.py result 42 --wait 60
+    python src/dev_client.py status
 
-    python dev_client.py schedule add "*/15 * * * *" file.exists 'path=D:\\landing\\*.csv' --days 7
-    python dev_client.py schedule list | runs 43 | remove 43
-    python dev_client.py schedule disable 43 --for 12h     # or --until ISO; omit both = until enable
-    python dev_client.py schedule enable 43
+    python src/dev_client.py schedule add "*/15 * * * *" file.exists 'path=D:\\landing\\*.csv' --days 7
+    python src/dev_client.py schedule list | runs 43 | remove 43
+    python src/dev_client.py schedule disable 43 --for 12h     # or --until ISO; omit both = until enable
+    python src/dev_client.py schedule enable 43
 
 Arguments are key=value (values parsed as JSON when possible, else text), or
 --args '{"json": "object"}'. For powershell.run, -f FILE / -c CODE sets `script`.
@@ -69,11 +69,10 @@ def submit(root, op, args=None, timeout=600, ttl=21600, note="", db=None, queue=
 
 
 def update_prod(root, src=None, force=False, note="", db=None):
-    """Build and sign a code package from `src` (default: this folder) into <root>/updates and queue an
+    """Build and sign a code package from the project folder `src` (default: this project) into <root>/updates and queue an
     `agent.update` job for it. Prod verifies the signature, deploys, runs `uv sync` if dependencies changed
     and restarts itself. Returns (job_id, package info)."""
-    pkg = talkdisk_update.build(src or os.path.dirname(os.path.abspath(__file__)),
-                                talkdisk_update.updates_dir(root))
+    pkg = talkdisk_update.build(src or tc.PROJECT_DIR, talkdisk_update.updates_dir(root))
     job_id = submit(root, "agent.update", {"package": pkg["name"], "sha256": pkg["sha256"], "force": bool(force)},
                     note=note or "update prod code to %s" % pkg["agent_version"], db=db)
     return job_id, pkg
@@ -110,7 +109,7 @@ def job_state(root, job_id):
     st = tc.chan_state(tc.jobs_dir(root), job_id)
     return {"finished": "finished",
             "awaiting_approval": "awaiting_approval (a person on prod must run "
-                                 "`python prod_agent.py approve %d`)" % job_id}.get(st, st)
+                                 "`python src/prod_agent.py approve %d`)" % job_id}.get(st, st)
 
 
 def _read_heartbeat(root):
@@ -399,7 +398,7 @@ def schedule_list(root):
             if st.get("last_error"):
                 item["last_error"] = st["last_error"]  # the prod agent failed while handling this schedule
             if st.get("status") == "awaiting_approval":
-                item["hint"] = "a person on prod must run `python prod_agent.py approve %s`" % item["id"]
+                item["hint"] = "a person on prod must run `python src/prod_agent.py approve %s`" % item["id"]
         except (FileNotFoundError, ValueError):
             item["status"] = "pending (prod agent has not picked it up yet)"
         pause = schedule_pause_info(root, item["id"])
@@ -550,7 +549,7 @@ def main():
                 pkg["name"], pkg["agent_version"], job_id))
             res = get_result(root, job_id, wait=a.wait, db=a.db)
             if res is None:
-                sys.stderr.write("[talkdisk] no result yet; check: dev_client.py result %d\n" % job_id)
+                sys.stderr.write("[talkdisk] no result yet; check: src/dev_client.py result %d\n" % job_id)
                 return 2
             return _print_result(res)
         if a.cmd == "log":
@@ -592,7 +591,7 @@ def main():
                 out = {"id": sid, "cron": talkdisk_cron.validate(a.cron),
                        "next_run_estimate": talkdisk_cron.Cron(a.cron).next_after(now).isoformat()}
                 if talkdisk_ops.needs_approval(a.op):
-                    out["note"] = "needs approval on prod: python prod_agent.py approve %d" % sid
+                    out["note"] = "needs approval on prod: python src/prod_agent.py approve %d" % sid
                 print(json.dumps(out))
             elif a.scmd == "list":
                 print(json.dumps(schedule_list(root), indent=2, ensure_ascii=False))
@@ -614,14 +613,14 @@ def main():
     sys.stderr.write("[talkdisk] submitted id=%d\n" % job_id)
     if talkdisk_ops.needs_approval(a.op):
         sys.stderr.write("[talkdisk] %s needs approval on prod if the agent runs with --approval manual: "
-                         "python prod_agent.py approve %d\n" % (a.op, job_id))
+                         "python src/prod_agent.py approve %d\n" % (a.op, job_id))
     if a.cmd == "submit":
         print(job_id)
         return 0
     wait = a.wait if a.wait is not None else max(a.timeout, talkdisk_ops.wait_seconds(a.op, args)) + 60
     res = get_result(root, job_id, wait=wait, db=a.db)
     if res is None:
-        sys.stderr.write("[talkdisk] no result after %ss; state=%s. Check later: dev_client.py result %d\n"
+        sys.stderr.write("[talkdisk] no result after %ss; state=%s. Check later: src/dev_client.py result %d\n"
                          % (wait, job_state(root, job_id), job_id))
         return 2
     return _print_result(res)
