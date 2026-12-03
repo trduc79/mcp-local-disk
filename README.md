@@ -159,6 +159,23 @@ Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.
 
 Each call blocks for at most 240 seconds. After that it returns the job ID, and the AI collects the result with `prod_result`.
 
+## Which agent is running, and stopping extras
+
+Only one agent should run per shared folder. Every agent process now registers itself in `agents/<instance>.json`
+(pid, host, version, start time, running job), refreshed every second and removed when it exits.
+
+| Where | Command |
+|---|---|
+| PROD terminal | `python src/prod_agent.py agents` lists registered agents **and** the `prod_agent.py` processes on this machine (so agents from old code, which do not register, show as `UNREGISTERED`) |
+| PROD terminal | `python src/prod_agent.py stop-agent <instance> [--now]` |
+| PROD terminal | `python src/prod_agent.py kill <pid>` ends a process on this machine (hung agent, or old code that ignores stop requests); a job it was running is reported as error by the next agent start, not re-run |
+| DEV terminal | `python src/dev_client.py agents` / `stop-agent <instance> [--now]` |
+| Dashboards | **Agents** tab on both (DEV has Stop / Stop now buttons; the PROD dashboard stays read-only); Overview shows a banner when more than one agent is alive; `prod_status` lists them and warns about duplicates |
+
+Stop is graceful by default: the agent finishes the job it is running, takes no new job, stops answering pings
+(so the remaining agent does) and exits. `--now` kills the running job (status `cancelled`). An agent still alive
+30 s after a `--now` request ends its own process. Old agents must be updated once (`update_prod`) to get this.
+
 ## PROD → DEV channel
 
 From a PROD shell (or a script a person runs there):
