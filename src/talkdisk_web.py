@@ -6,8 +6,10 @@ no CDN: it works on an offline PROD).
     python src/talkdisk_web.py prod --port 9000 --root \\\\tsclient\\Z\\talkdisk
 
 Design rules:
-  * READ-ONLY. There is no button that changes anything: approvals, stop, promote and schedule changes stay in
-    the CLI / MCP tools, so the web port can never become a way around the approval gate.
+  * READ-ONLY, with ONE exception: the DEV dashboard has a "Deploy" tab that queues a signed `agent.update`
+    (same as scripts/update_prod.sh). Prod still verifies the signature, so the web port is not a way around a
+    gate. The POST needs the per-run page token, a same-origin Origin and an allowed Host. Approvals, stop, promote
+    and schedule changes stay in the CLI / MCP tools, and PROD's dashboard has no write endpoint at all.
   * Binds to 127.0.0.1 only and rejects other Host headers (DNS rebinding). --bind-all exists but is not advised.
   * Result DATA is never served: only status, timings and sizes. Job text coming from the share (arguments,
     logs) is rendered as text, never as HTML.
@@ -17,6 +19,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -279,6 +282,31 @@ def dev_asks(root):
     return dev_responder.list_asks(root)
 
 
+def deploy_info(root):
+    """What the Deploy tab shows: local code version, whether the signing key exists, prod agent state."""
+    import talkdisk_update
+    info = {"agent": heartbeat(root), "installed_local": talkdisk_update.installed_info(tc.PROJECT_DIR)}
+    try:
+        info["local_version"] = talkdisk_update._agent_version(tc.PROJECT_DIR)
+    except Exception:  # noqa: BLE001
+        info["local_version"] = None
+    try:
+        talkdisk_update.load_key()
+        info["key_ok"] = True
+    except Exception as exc:  # noqa: BLE001 - the text names the env var, never the value
+        info["key_ok"] = False
+        info["key_error"] = str(exc)
+    return info
+
+
+def deploy(root, force=False, note=""):
+    """Build + sign + queue agent.update (dev_client.update_prod). Returns the job id and package facts."""
+    import dev_client
+    job_id, pkg = dev_client.update_prod(root, force=bool(force), note=_cap(str(note or ""), 200))
+    return {"ok": True, "job_id": job_id, "package": pkg["name"], "agent_version": pkg.get("agent_version"),
+            "sha256": pkg["sha256"]}
+
+
 # ------------------------------------------------------------------ PROD only
 
 def prod_approvals(approval_dir):
@@ -339,6 +367,8 @@ class Dashboard(ThreadingHTTPServer):
     def __init__(self, addr, role, root, approval_dir):
         super().__init__(addr, Handler)
         self.role, self.root, self.approval_dir = role, root, approval_dir
+        self.token = secrets.token_urlsafe(24)       # page token: a cross-site form cannot know it
+        self.deploy_lock = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -372,7 +402,8 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         try:
             if url.path in ("/", "/index.html"):
-                return self._send(200, PAGE.replace("__ROLE__", s.role), "text/html; charset=utf-8")
+                return self._send(200, PAGE.replace("__ROLE__", s.role).replace("__TOKEN__", s.token),
+                                  "text/html; charset=utf-8")
             if not url.path.startswith("/api/"):
                 return self._json({"error": "not found"}, 404)
             name = url.path[5:]
@@ -398,6 +429,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(dev_kv())
                 if name == "asks":
                     return self._json(dev_asks(s.root))
+                if name == "deploy":
+                    return self._json(deploy_info(s.root))
             if s.role == "prod":
                 if name == "approvals":
                     return self._json(prod_approvals(s.approval_dir))
@@ -408,6 +441,45 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "bad request"}, 400)
         except Exception as exc:  # noqa: BLE001 - a share blip must not kill the dashboard
             return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+
+
+def _post_allowed(handler):
+    """Host allowed, Origin (when sent) is this very server, token matches."""
+    srv = handler.server
+    host_hdr = handler.headers.get("Host") or ""
+    if not srv.bind_all and re.sub(r":\d+$", "", host_hdr) not in ALLOWED_HOSTS:
+        return False
+    origin = handler.headers.get("Origin")
+    if origin is not None and origin != "http://%s" % host_hdr:
+        return False
+    return secrets.compare_digest(handler.headers.get("X-Talkdisk-Token") or "", srv.token)
+
+
+def _do_post(self):
+    s = self.server
+    url = urlparse(self.path)
+    if s.role != "dev" or url.path != "/api/update":
+        return self._json({"error": "not implemented"}, 501)     # prod has no write endpoint at all
+    if not _post_allowed(self):
+        return self._json({"error": "forbidden"}, 403)
+    try:
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(min(n, 10_000)) or b"{}")
+        if not isinstance(body, dict):
+            raise ValueError
+    except ValueError:
+        return self._json({"error": "bad request"}, 400)
+    if not s.deploy_lock.acquire(blocking=False):
+        return self._json({"error": "an update is already being built"}, 409)
+    try:
+        return self._json(deploy(s.root, body.get("force"), body.get("note")))
+    except Exception as exc:  # noqa: BLE001 - UpdateError, missing key, share unreachable
+        return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    finally:
+        s.deploy_lock.release()
+
+
+Handler.do_POST = _do_post
 
 
 def make_server(role, root, port=None, bind="127.0.0.1", bind_all=False,
@@ -503,9 +575,9 @@ dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0}dt{c
 <span class="mut" id="stamp"></span><label class="mut"><input type="checkbox" id="auto" checked> auto-refresh</label></header>
 <main id="main"></main><aside id="drawer"></aside>
 <script>
-const ROLE="__ROLE__";
+const ROLE="__ROLE__",TOKEN="__TOKEN__";
 const TABS=[["overview","Overview"],["jobs","Jobs"],["schedules","Schedules"]]
- .concat(ROLE==="dev"?[["stats","Stats"],["history","History"],["requests","From prod"]]:[["approvals","Approvals"],["requests","To dev"],["log","Agent log"],["config","Config"]]);
+ .concat(ROLE==="dev"?[["stats","Stats"],["history","History"],["requests","From prod"],["deploy","Deploy"]]:[["approvals","Approvals"],["requests","To dev"],["log","Agent log"],["config","Config"]]);
 let tab=location.hash.slice(1)||"overview";if(!TABS.some(t=>t[0]===tab))tab="overview";
 const $=s=>document.querySelector(s);
 const esc=v=>String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -547,6 +619,14 @@ async requests(){const r=await api("prod_requests");let h="";
  if(ROLE==="dev"){const asks=await api("asks");h+=`<h2>Questions waiting for your answer</h2>`+table(["ID","Job","Question","From","Asked"],asks.map(a=>`<tr><td>${a.id}</td><td>${a.job_id==null?"":a.job_id}</td><td>${esc(a.question)}<div class="mut">${esc(a.context)}</div></td><td>${esc(a.from)}</td><td>${ago(a.created_at)}</td></tr>`),"None. Answer with the dev_reply MCP tool.");
   const kv=await api("kv");h+=`<h2>KV store (keys only)</h2>`+table(["Key","Size","Updated","By"],kv.map(k=>`<tr><td>${esc(k.key)}</td><td>${kb(k.size)}</td><td>${ago(k.updated_at)}</td><td>${esc(k.updated_by)}</td></tr>`),"Empty.")}
  return h+`<h2>Requests from prod (latest ${r.length})</h2>`+table(["ID","Kind","State","Status","Job","From","Created","Question / key"],r.map(x=>`<tr><td>${x.id}</td><td>${esc(x.kind)}</td><td>${pill(x.state)}</td><td>${x.status?pill(x.status):""}</td><td>${x.job_id==null?"":x.job_id}</td><td>${esc(x.host)} ${esc(x.by)}</td><td>${ago(x.created_at)}</td><td>${esc(x.question||x.key)}</td></tr>`),"No requests.")},
+async deploy(){const d=await api("deploy"),a=d.agent;let h="";
+ if(!d.key_ok)h+=`<div class="banner">${esc(d.key_error)}. Updates cannot be signed.</div>`;
+ if(!a.alive)h+=`<div class="banner warn">Prod agent is not alive: the update will wait in the queue until it is.</div>`;
+ h+=`<div class="tip">Builds and signs this machine's code and queues <code>agent.update</code> (same as scripts/update_prod.sh). Prod verifies the signature, deploys and restarts itself.</div>`
+  +`<div class="grid">`+card("Local code",esc(d.local_version||"?"),d.installed_local?"installed: "+esc(JSON.stringify(d.installed_local)):"")+card("Prod agent",a.alive?"alive":"down",a.host?esc(a.host)+" · "+ago(a.heartbeat):"",a.alive?"ok":"bad")+card("Signing key",d.key_ok?"set":"missing","",d.key_ok?"ok":"bad")+`</div>`
+  +`<p><input id="dnote" placeholder="note (optional)" size="40"> <label><input type="checkbox" id="dforce"> force (allow an older package)</label></p>`
+  +`<p><button id="dgo" onclick="pushProd()" ${d.key_ok?"":"disabled"}>Push to prod</button> <span id="dmsg" class="mut"></span></p>`;
+ return h},
 async approvals(){const a=await api("approvals");let h=`<div class="tip">Read-only. Approve or reject in a PROD terminal: <code>python src/prod_agent.py approvals</code>. Approvals folder: ${esc(a.dir)}</div>`;
  if(!a.exists)h+=`<p class="mut">The approvals folder does not exist yet (nothing was ever gated).</p>`;
  h+=`<h2>Waiting (${a.pending.length})</h2>`+(a.pending.length?a.pending.map(r=>{const args=Object.assign({},r.args),sc=args.script;delete args.script;return `<div class="card" style="margin-bottom:10px"><b>${esc(r.key)}</b> ${pill(r.op,"warn")} <span class="mut">by ${esc(r.submitted_by)} · requested ${ago(r.requested_at)}</span>${r.kind==="schedule"?`<div>cron <code>${esc(r.cron)}</code> ${esc(r.tz)} until ${esc(r.until)}</div>`:""}${r.note?`<div>${esc(r.note)}</div>`:""}${Object.keys(args).length?`<pre>${esc(JSON.stringify(args,null,2))}</pre>`:""}${sc!=null?`<pre>${esc(sc)}</pre>`:""}<div class="tip">Review the full text in the terminal before approving: <code>${esc(r.cli)}</code></div></div>`}).join(""):`<p class="mut">Nothing is waiting.</p>`);
@@ -560,10 +640,17 @@ async function job(id){const d=$("#drawer");d.className="open";d.innerHTML="Load
  try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
   `<h2>Arguments</h2><pre>${esc(JSON.stringify(j.args,null,2))}</pre>`+(j.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(j.error,null,2))}</pre>`:"")+`<h2>Log</h2><pre>${esc((j.log||[]).join("\n")||"(empty)")}</pre>`}
  catch(e){d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><p class="bad">${esc(e.message)}</p>`}}
-async function render(){try{$("#main").innerHTML=await V[tab]();$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){$("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
+async function pushProd(){const f=$("#dforce").checked;
+ if(!confirm("Deploy this machine's code to PROD"+(f?" (force)":"")+"? The prod agent will restart."))return;
+ const b=$("#dgo"),m=$("#dmsg");b.disabled=true;m.textContent="building and queueing...";
+ try{const r=await fetch("/api/update",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({force:f,note:$("#dnote").value})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
+  m.innerHTML="queued as job "+j.job_id+" ("+esc(j.package)+")";job(j.job_id)}
+ catch(e){m.innerHTML=`<span class="bad">${esc(e.message)}</span>`}b.disabled=false}
+async function render(){if(tab==="deploy"&&$("#dgo")&&$("#dgo").disabled)return;try{$("#main").innerHTML=await V[tab]();$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){$("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
 function nav(){$("#nav").innerHTML=TABS.map(t=>`<button class="${t[0]===tab?"on":""}" onclick="go('${t[0]}')">${t[1]}</button>`).join("")}
 function go(t){tab=t;location.hash=t;nav();render()}
-nav();render();setInterval(()=>{if($("#auto").checked&&!$("#drawer").classList.contains("open"))render()},5000);
+nav();render();setInterval(()=>{if($("#auto").checked&&!$("#drawer").classList.contains("open")&&tab!=="deploy")render()},5000);
 </script></body></html>
 """
 

@@ -100,3 +100,61 @@ def test_schedules_and_prod_requests(env, serve):
     s = json.loads(get(base + "/api/schedules")[1])
     assert s[0]["cron"] == "*/5 * * * *" and s[0]["op"] == "file.list"
     assert get(base + "/api/prod_requests")[0] == 200 and get(base + "/api/agent_log")[0] == 200
+
+
+# ---- the one write: DEV "Deploy" tab queues a signed agent.update
+
+def post(url, body=None, headers=None):
+    req = urllib.request.Request(url, data=json.dumps(body or {}).encode(), method="POST",
+                                 headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def _token(srv_url):
+    import re
+    return re.search(r'TOKEN="([^"]+)"', get(srv_url + "/")[1]).group(1)
+
+
+def test_deploy_info_and_push(env, serve, monkeypatch):
+    monkeypatch.setenv("TALKDISK_UPDATE_KEY", "k" * 40)
+    base = serve("dev")
+    info = json.loads(get(base + "/api/deploy")[1])
+    assert info["key_ok"] and info["local_version"]
+    tok = _token(base)
+    code, body = post(base + "/api/update", {"note": "from web"}, {"X-Talkdisk-Token": tok})
+    r = json.loads(body)
+    assert code == 200 and r["ok"] and r["package"].startswith("talkdisk-")
+    jobs = json.loads(get(base + "/api/jobs")[1])
+    assert jobs[0]["id"] == r["job_id"] and jobs[0]["op"] == "agent.update"
+
+
+def test_deploy_post_is_guarded(env, serve, monkeypatch):
+    monkeypatch.setenv("TALKDISK_UPDATE_KEY", "k" * 40)
+    base = serve("dev")
+    tok = _token(base)
+    assert post(base + "/api/update")[0] == 403                                            # no token
+    assert post(base + "/api/update", None, {"X-Talkdisk-Token": "x" * 32})[0] == 403      # wrong token
+    assert post(base + "/api/update", None, {"X-Talkdisk-Token": tok, "Origin": "http://evil.example"})[0] == 403
+    assert post(base + "/api/update", None, {"X-Talkdisk-Token": tok, "Host": "evil.example"})[0] == 403
+    assert json.loads(get(base + "/api/jobs")[1]) == []                                    # nothing was queued
+
+
+def test_prod_has_no_deploy_endpoint(env, serve):
+    base = serve("prod")
+    assert post(base + "/api/update")[0] == 501
+    assert get(base + "/api/deploy")[0] == 404
+    assert "pushProd" in get(serve("dev") + "/")[1]
+
+
+def test_deploy_without_key_reports_error(env, serve, monkeypatch):
+    import talkdisk_update as tu
+    monkeypatch.delenv("TALKDISK_UPDATE_KEY", raising=False)
+    monkeypatch.setattr(tu.talkdisk_sql, "_ensure_env", lambda: None)
+    base = serve("dev")
+    assert json.loads(get(base + "/api/deploy")[1])["key_ok"] is False
+    code, body = post(base + "/api/update", None, {"X-Talkdisk-Token": _token(base)})
+    assert code == 500 and "TALKDISK_UPDATE_KEY" in body
