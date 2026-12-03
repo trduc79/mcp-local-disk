@@ -17,7 +17,10 @@ which both machines see:
         error.json                  OUT  only when it did not succeed: what went wrong (+ traceback)
         finished                    OUT  written LAST; its mere presence means "done". Content = exit
                                          code: 0 succeeded, anything else failed
-      agent.heartbeat               PROD agent writes this every second ("<utc> <host> layout=2")
+      heartbeat/<id>.hb             PROD agent writes a NEW file every second ("<utc> <host> layout=2 ..."), id
+                                    increasing; never rewrites one (a rewrite can fail when DEV has it open).
+                                    DEV reads the highest id and deletes files older than 5 minutes
+      agent.heartbeat               legacy single file of agents older than this layout; read only as a fallback
       ping.json / pong.json         DEV asks, PROD answers (one writer each): ping, task status, promote/demote
                                     {nonce, action, id?} -> {nonce, ok, pong?, ...}. Answered by a background
                                     thread, so it works while a long job runs.
@@ -115,7 +118,17 @@ def channel_dirs(root):
 
 
 AGENTS = "agents"
-AGENT_FRESH_SEC = 60     # a registry entry older than this belongs to an agent that is gone or stuck
+AGENT_FRESH_ENV = "TALKDISK_AGENT_FRESH_SEC"
+
+
+def agent_fresh_sec():
+    """A heartbeat / registry entry older than this (default 60 s) belongs to an agent that is gone or stuck.
+    Read on each call so a .env loaded after import still applies."""
+    try:
+        v = float(os.environ.get(AGENT_FRESH_ENV) or 60)
+        return v if v > 0 else 60.0
+    except ValueError:
+        return 60.0
 AGENT_FORGET_SEC = 86400  # ... and one older than this is deleted by whoever lists the agents
 
 
@@ -157,7 +170,7 @@ def list_agents(root, forget_old=True):
                 except OSError:
                     pass
             continue
-        info.update(age_sec=round(age, 1), alive=age < AGENT_FRESH_SEC,
+        info.update(age_sec=round(age, 1), alive=age < agent_fresh_sec(),
                     stopping=os.path.exists(agent_stop_file(root, info.get("instance") or n[:-5])))
         out.append(info)
     return sorted(out, key=lambda a: a["heartbeat"], reverse=True)
@@ -174,7 +187,7 @@ def request_agent_stop(root, instance, mode="graceful", by=""):
 
 
 def ensure_layout(root):
-    for d in (jobs_dir(root), to_dev_dir(root), schedules_dir(root), agents_dir(root)):
+    for d in (jobs_dir(root), to_dev_dir(root), schedules_dir(root), agents_dir(root), heartbeat_dir(root)):
         os.makedirs(d, exist_ok=True)
     marker = os.path.join(root, "layout.json")
     if not os.path.exists(marker):
@@ -324,6 +337,70 @@ def write_json_atomic(path, data):
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+HEARTBEAT_DIR = "heartbeat"
+HEARTBEAT_KEEP_SEC = 300   # DEV deletes heartbeat files older than this
+
+
+def heartbeat_dir(root):
+    return os.path.join(root, HEARTBEAT_DIR)
+
+
+def heartbeat_ids(root):
+    """Ids of the heartbeat files present, ascending."""
+    try:
+        names = os.listdir(heartbeat_dir(root))
+    except OSError:
+        return []
+    return sorted(i for i in (id_from_name(n) for n in names if n.endswith(".hb")) if i is not None)
+
+
+def write_heartbeat(root, hb_id, text):
+    """Write heartbeat/<id>.hb under a temp name, then rename: a brand new name, so nothing to lock against."""
+    d = heartbeat_dir(root)
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, "%s.%s.tmp" % (id_name(hb_id), uuid.uuid4().hex[:8]))
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.rename(tmp, os.path.join(d, id_name(hb_id) + ".hb"))
+
+
+def read_latest_heartbeat(root):
+    """(text, mtime) of the highest-id readable heartbeat file; falls back to the legacy agent.heartbeat.
+    Raises FileNotFoundError when there is none."""
+    for i in reversed(heartbeat_ids(root)[-5:]):
+        p = os.path.join(heartbeat_dir(root), id_name(i) + ".hb")
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                text = fh.read()
+            if text.strip():
+                return text, os.path.getmtime(p)
+        except OSError:
+            continue
+    p = os.path.join(root, "agent.heartbeat")
+    with open(p, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    return text, os.path.getmtime(p)
+
+
+def clean_heartbeats(root, keep_sec=HEARTBEAT_KEEP_SEC):
+    """DEV side: delete heartbeat files (and stray temp files) older than keep_sec. The newest file is always kept."""
+    d = heartbeat_dir(root)
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return 0
+    now, removed = time.time(), 0
+    for n in names[:-1]:
+        p = os.path.join(d, n)
+        try:
+            if now - os.path.getmtime(p) > keep_sec:
+                os.remove(p)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def write_text_atomic(path, text):

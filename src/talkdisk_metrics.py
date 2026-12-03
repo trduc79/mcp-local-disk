@@ -74,11 +74,9 @@ def _sec(a, b, shift=0.0):
 
 def estimate_clock_skew(root):
     """PROD clock minus DEV clock, from the heartbeat's content vs its mtime."""
-    p = os.path.join(root, "agent.heartbeat")
     try:
-        mtime = os.path.getmtime(p)
-        with open(p, "r", encoding="utf-8") as fh:
-            ts = _ts(fh.read().split(" ", 1)[0])
+        text, mtime = tc.read_latest_heartbeat(root)
+        ts = _ts(text.split(" ", 1)[0])
     except (OSError, IndexError):
         return None
     if ts is None or abs(datetime.now(timezone.utc).timestamp() - mtime) > 120:

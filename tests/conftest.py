@@ -60,7 +60,7 @@ class AgentProc:
              "--approval-dir", env.approval_dir, *extra],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ))
         deadline = time.time() + 10
-        while not os.path.exists(os.path.join(env.root, "agent.heartbeat")):
+        while not __import__("talkdisk_common").heartbeat_ids(env.root):
             if time.time() > deadline:
                 raise RuntimeError("agent did not start")
             time.sleep(0.05)

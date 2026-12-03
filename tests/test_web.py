@@ -43,7 +43,7 @@ def test_pages_and_overview_both_roles(env, agent, serve):
         assert code == 200 and 'const ROLE="%s"' % role in html and "<script src" not in html
         code, body = get(base + "/api/overview")
         o = json.loads(body)
-        assert code == 200 and o["agent"]["alive"] and o["role"] == role and "disk" in o
+        assert code == 200 and o["agent"]["alive"] and o["role"] == role and "disk" in o, (role, o["agent"], o["data_source"])
 
 
 def test_jobs_listing_detail_and_no_result_data(env, agent, serve):

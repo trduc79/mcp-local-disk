@@ -69,7 +69,9 @@ C:\talkdisk\                       (\\tsclient\Z\talkdisk on PROD)
   ping.json pong.json              DEV <-> PROD single-writer request/answer files
   to_dev/<id>/                     reverse channel (PROD asks DEV), same files, roles swapped
   to_dev/dev.heartbeat, dev.log
-  agent.heartbeat                  PROD writes every second (liveness, clock skew, layout=2)
+  heartbeat/<id>.hb                PROD writes a new file every second (increasing id, never rewritten);
+                                   DEV reads the highest id and deletes files older than 5 min
+                                   (liveness, clock skew, layout=2). Legacy: agent.heartbeat
   agent.log                        PROD audit log
 ```
 
@@ -226,7 +228,7 @@ Two more tables:
 
 **Clock skew.**
 - Durations that span both machines are corrected by `clock_skew_sec`, which is PROD's clock minus DEV's.
-- The skew is estimated from `agent.heartbeat`: the time written inside the file is PROD's clock, while the file's modification time comes from the disk it lives on, which is DEV's.
+- The skew is estimated from the latest `heartbeat/<id>.hb`: the time written inside the file is PROD's clock, while the file's modification time comes from the disk it lives on, which is DEV's.
 - Accuracy is about ±1–2 s.
 
 **Reports.**

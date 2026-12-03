@@ -117,9 +117,11 @@ def job_state(root, job_id):
 
 
 def _read_heartbeat(root):
-    """(timestamp, host, layout) from agent.heartbeat; layout is 1 for agents that predate id folders."""
-    with open(os.path.join(root, "agent.heartbeat"), "r", encoding="utf-8") as fh:
-        ts, _, rest = fh.read().strip().partition(" ")
+    """(timestamp, host, layout) from the highest-id file in heartbeat/ (older agents: agent.heartbeat); layout
+    is 1 for agents that predate id folders. DEV is the one that deletes heartbeat files older than 5 minutes."""
+    tc.clean_heartbeats(root)
+    text, _ = tc.read_latest_heartbeat(root)
+    ts, _, rest = text.strip().partition(" ")
     words = rest.split()
     layout = 1
     for w in words[1:]:
@@ -132,7 +134,7 @@ def check_agent_layout(root):
     """Refuse to queue jobs for a live prod agent that uses another folder layout: it would never see them."""
     try:
         ts, host, layout = _read_heartbeat(root)
-        alive = (datetime.now(timezone.utc) - tc.parse_iso(ts)).total_seconds() < tc.AGENT_FRESH_SEC
+        alive = (datetime.now(timezone.utc) - tc.parse_iso(ts)).total_seconds() < tc.agent_fresh_sec()
     except (FileNotFoundError, ValueError):
         return
     if alive and layout != tc.LAYOUT_VERSION:
@@ -257,7 +259,7 @@ def agent_status(root):
     try:
         ts, host, layout = _read_heartbeat(root)
         age = (datetime.now(timezone.utc) - tc.parse_iso(ts)).total_seconds()
-        info.update(agent_host=host, heartbeat=ts, heartbeat_age_sec=round(age, 1), agent_alive=age < tc.AGENT_FRESH_SEC,
+        info.update(agent_host=host, heartbeat=ts, heartbeat_age_sec=round(age, 1), agent_alive=age < tc.agent_fresh_sec(),
                     layout=layout)
         if layout != tc.LAYOUT_VERSION:
             info["layout_mismatch"] = "agent uses layout %s, DEV expects %s: update PROD" % (layout, tc.LAYOUT_VERSION)

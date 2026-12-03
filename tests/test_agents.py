@@ -32,7 +32,7 @@ def test_agent_registers_each_tick_and_leaves_cleanly(env):
     a.background_tick()
     (x,) = tc.list_agents(env.root)
     assert x["instance"] == a.instance and x["pid"] == os.getpid() and x["alive"] and x["status"] == "running"
-    assert "instance=%s" % a.instance in open(os.path.join(env.root, "agent.heartbeat")).read()
+    assert "instance=%s" % a.instance in tc.read_latest_heartbeat(env.root)[0]
     a.unregister()
     assert tc.list_agents(env.root) == []
 
@@ -164,3 +164,29 @@ def test_web_agents_tab_and_guarded_stop(env, serve):
     assert code == 200 and json.loads(body)["mode"] == "now"
     assert tc.read_json(tc.agent_stop_file(env.root, a.instance))["mode"] == "now"
     assert "stopAgent" in get(dev + "/")[1]
+
+
+def test_heartbeat_is_a_new_file_per_tick_and_dev_reads_the_highest_id(env):
+    a = make_agent(env)
+    for _ in range(3):
+        a.background_tick()
+    assert tc.heartbeat_ids(env.root)[-3:] == [n for n in range(tc.heartbeat_ids(env.root)[-1] - 2,
+                                                                tc.heartbeat_ids(env.root)[-1] + 1)]
+    assert len(tc.heartbeat_ids(env.root)) == 3
+    assert dc._read_heartbeat(env.root)[1]
+    b = make_agent(env)                      # a restarted agent continues after the highest id
+    b.background_tick()
+    assert tc.heartbeat_ids(env.root)[-1] == 4
+
+
+def test_dev_deletes_heartbeats_older_than_five_minutes_but_keeps_the_newest(env):
+    a = make_agent(env)
+    for _ in range(4):
+        a.background_tick()
+    ids = tc.heartbeat_ids(env.root)
+    old = time.time() - 400
+    for i in ids:                            # everything looks 6+ minutes old
+        p = os.path.join(tc.heartbeat_dir(env.root), tc.id_name(i) + ".hb")
+        os.utime(p, (old, old))
+    dc._read_heartbeat(env.root)
+    assert tc.heartbeat_ids(env.root) == [ids[-1]]

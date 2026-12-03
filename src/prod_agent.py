@@ -330,6 +330,7 @@ class Agent:
         self.restart_requested = False  # set after a successful agent.update: main() exits so the launcher relaunches
         self.instance = uuid.uuid4().hex[:8]  # names this process in agents/<instance>.json (see `agents`)
         self.started_at = tc.utcnow_iso()
+        self._hb_id = None
         self.stop_mode = None           # "graceful" | "now" once an operator asked this agent to exit
         self._stop_at = None            # monotonic time the stop request was first seen
 
@@ -568,9 +569,15 @@ class Agent:
 
     def heartbeat(self):
         now = tc.utcnow_iso()
-        tc.write_text_atomic(os.path.join(self.root, "agent.heartbeat"),
-                             "%s %s layout=%d instance=%s pid=%d\n" % (
-                                 now, socket.gethostname(), tc.LAYOUT_VERSION, self.instance, os.getpid()))
+        if self._hb_id is None:      # continue after the highest id on disk (DEV may have cleaned the rest)
+            ids = tc.heartbeat_ids(self.root)
+            self._hb_id = ids[-1] if ids else 0
+        self._hb_id += 1
+        try:
+            tc.write_heartbeat(self.root, self._hb_id, "%s %s layout=%d instance=%s pid=%d\n" % (
+                now, socket.gethostname(), tc.LAYOUT_VERSION, self.instance, os.getpid()))
+        except OSError as e:
+            log(self.root, "HEARTBEAT write failed (will try the next id): %s" % e)
         self.register(now)
 
     def register(self, now=None, status=None):
@@ -1355,6 +1362,7 @@ def main(argv=None):
         len([o for o in talkdisk_ops.OPS if agent.allowed(o)])))
     agent.recover()
     if not a.once:
+        agent.heartbeat()   # first beat before the snapshot thread's first pass, so the dashboard never starts 'down'
         threading.Thread(target=_background_loop, args=(agent,), daemon=True, name="talkdisk-ping").start()
         threading.Thread(target=talkdisk_web.snapshot_loop, args=(root,), daemon=True, name="talkdisk-snapshot").start()
     while True:

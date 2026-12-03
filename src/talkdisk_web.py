@@ -92,8 +92,7 @@ def _rows_of(result):
 
 def heartbeat(root):
     try:
-        with open(os.path.join(root, "agent.heartbeat"), "r", encoding="utf-8") as fh:
-            ts, _, rest = fh.read().strip().partition(" ")
+        ts, _, rest = tc.read_latest_heartbeat(root)[0].strip().partition(" ")
     except OSError:
         return {"alive": False, "heartbeat": None}
     words = rest.split()
@@ -102,7 +101,7 @@ def heartbeat(root):
         if w.startswith("layout="):
             layout = int(w[7:]) if w[7:].isdigit() else 1
     age = _age(ts)
-    return {"alive": age is not None and age < tc.AGENT_FRESH_SEC, "heartbeat": ts, "age_sec": age,
+    return {"alive": age is not None and age < tc.agent_fresh_sec(), "heartbeat": ts, "age_sec": age,
             "host": words[0] if words else "", "layout": layout,
             "layout_ok": layout == tc.LAYOUT_VERSION}
 
