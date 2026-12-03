@@ -50,6 +50,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -477,7 +478,12 @@ def _expand(path):
 
 def op_file_list(a):
     root = a["path"]
-    if not os.path.isdir(root):
+    try:
+        st = os.stat(root)  # unlike os.path.isdir, this tells us WHY (WinError 53/67 = share not found, 5 = access denied)
+    except OSError as exc:
+        raise OpRuntimeError("cannot access folder %s: %s (agent runs as %s)" % (
+            root, exc, os.environ.get("USERNAME") or os.environ.get("USER") or "?")) from None
+    if not stat.S_ISDIR(st.st_mode):
         raise OpRuntimeError("not a folder: %s" % root)
     items, truncated = [], False
     walker = os.walk(root) if a["recursive"] else [(root, *_split_dir(root))]
