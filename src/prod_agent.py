@@ -1361,6 +1361,8 @@ def main(argv=None):
     log(root, "START instance=%s pid=%d host=%s allow=%s approval=%s schedules=%s ops=%d" % (
         agent.instance, os.getpid(), socket.gethostname(), ",".join(allow), a.approval, "off" if a.no_schedules else "on",
         len([o for o in talkdisk_ops.OPS if agent.allowed(o)])))
+    global _AGENT
+    _AGENT = agent
     agent.recover()
     if not a.once:
         agent.heartbeat()   # first beat before the snapshot thread's first pass, so the dashboard never starts 'down'
@@ -1389,5 +1391,48 @@ def main(argv=None):
     return 0
 
 
+_AGENT = None   # the running Agent, for the Ctrl+C message
+
+
+def on_ctrl_c(agent):
+    """Ctrl+C on prod: say which job is being stopped (console and agent.log), kill its process tree so it does
+    not keep running unseen, and leave. The job is reported as failed by the next start (recover())."""
+    if agent is None:
+        return 130
+    # Called from the signal handler, before the main thread unwinds (current is cleared then). The handler runs
+    # on the main thread, which may hold the lock right now: take it with a timeout instead of waiting forever.
+    got = agent._lock.acquire(timeout=1)
+    try:
+        cur = dict(agent.current) if agent.current else None
+        ctls = list(agent._runs.values())
+    finally:
+        if got:
+            agent._lock.release()
+    if cur:
+        kind = "schedule" if cur.get("schedule") else "job"
+        msg = "Ctrl+C: stopping %s #%s (%s), running since %s" % (kind, cur.get("id"), cur.get("op"), cur.get("since"))
+    else:
+        msg = "Ctrl+C: no job is running; stopping the agent"
+    print("\n[talkdisk] " + msg, flush=True)
+    try:
+        log(agent.root, "CTRL+C agent=%s: %s" % (agent.instance, msg))
+        for ctl in ctls:
+            ctl.stop("Ctrl+C on prod")
+        agent.unregister()
+    except Exception:  # noqa: BLE001 - leaving anyway
+        pass
+    return 130
+
+
+def _sigint(signum, frame):
+    on_ctrl_c(_AGENT)
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    signal.signal(signal.SIGINT, _sigint)
+    try:
+        rc = main()
+    except KeyboardInterrupt:
+        rc = 130
+    sys.exit(rc)

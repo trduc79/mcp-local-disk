@@ -183,3 +183,25 @@ def test_default_run_timeout_is_ten_minutes_and_configurable():
     cli = subprocess.run([sys.executable, os.path.join(os.path.dirname(pa.__file__), "prod_agent.py"), "--help"],
                          capture_output=True, text=True)
     assert "--job-timeout" in cli.stdout and "--queue-timeout" in cli.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sends SIGINT")
+def test_ctrl_c_names_the_job_it_stops(env):
+    import signal
+    proc = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(pa.__file__), "prod_agent.py"),
+                             "--interval", "0.2", "--approval-dir", env.approval_dir],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ))
+    try:
+        deadline = time.time() + 10
+        while not tc.heartbeat_ids(env.root) and time.time() < deadline:
+            time.sleep(0.05)
+        jid = dc.submit(env.root, "file.wait", {"path": str(env.files / "never.csv"), "timeout_sec": 120})
+        wait_state(env, jid, "running")
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 130 and "Traceback" not in err
+    assert "Ctrl+C: stopping job #%d (file.wait)" % jid in out
+    assert "CTRL+C" in open(os.path.join(env.root, "agent.log"), encoding="utf-8").read()
