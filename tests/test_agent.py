@@ -511,3 +511,33 @@ def test_completed_schedule_rearm_runs_again(env, monkeypatch):
     _tick_minutes(agent, clock, start + timedelta(minutes=3), 3)
     st = _state(env, sid)
     assert len(runs(env, sid)) == 2 and st["status"] == "completed" and st["run_count"] == 2   # a new window of 1 run
+
+
+def test_deleted_schedule_can_be_restored(env, monkeypatch):
+    agent = make_agent(env)
+    start = datetime(2026, 12, 3, 10, 0, 5)
+    clock = Clock(start)
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files / "*.csv")}, note="keep me")
+    agent.process_schedules()
+    _tick_minutes(agent, clock, start, 2)
+    assert dc.schedule_remove(env.root, sid)
+    agent.process_schedules()
+    assert _state(env, sid)["status"] == "removed"
+    tc.restore_schedule(env.root, sid)
+    with pytest.raises(ValueError):
+        tc.restore_schedule(env.root, sid)                       # not deleted any more
+    _tick_minutes(agent, clock, start + timedelta(minutes=2), 2)
+    st = _state(env, sid)
+    assert st["status"] == "active" and st["run_count"] >= 1
+    main = tc.read_json(tc.id_file(tc.schedules_dir(env.root), sid, tc.MAIN_FILE))
+    assert main["note"] == "keep me" and not os.path.exists(tc.id_file(tc.schedules_dir(env.root), sid, tc.DELETED_FILE))
+
+
+def test_stats_survive_a_run_without_op(env):
+    import talkdisk_metrics as tm
+    db = os.path.join(env.root, "m.db")
+    con = tm._db(db)
+    con.execute("INSERT INTO schedule_runs (schedule_id, scheduled_minute, op, status) VALUES (1, '2026-12-03T10:00', NULL, 'cancelled')")
+    con.commit(); con.close()
+    assert "(unknown)" in tm.stats(db_path=db)["schedules"]

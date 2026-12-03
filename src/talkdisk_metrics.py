@@ -252,7 +252,7 @@ def stats(db_path=None, since=None, op=None):
         con.close()
     by_op = {}
     for kind, status, qw, aw, run, total, nrows, nbytes, trunc in rows:
-        by_op.setdefault(kind, []).append((status, qw, aw, run, total, nrows, nbytes, trunc))
+        by_op.setdefault(kind or "(unknown)", []).append((status, qw, aw, run, total, nrows, nbytes, trunc))
     out = {"since": since, "operations": {}, "schedules": {}}
     for kind, items in sorted(by_op.items()):
         done = [i for i in items if i[0] is not None]
@@ -274,7 +274,7 @@ def stats(db_path=None, since=None, op=None):
         }
     by_sched = {}
     for sop, status, run in sched:
-        by_sched.setdefault(sop, []).append((status, run))
+        by_sched.setdefault(sop or "(unknown)", []).append((status, run))   # a closed orphan run may carry no op
     for sop, items in sorted(by_sched.items()):
         out["schedules"][sop] = {"runs": len(items),
                                  "success_rate": round(sum(1 for s, _ in items if s == "ok") / len(items), 3),

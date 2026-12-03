@@ -181,7 +181,7 @@ def list_schedules(root):
         state = _read_json(os.path.join(folder, tc.STATE_FILE)) or {}
         if main is None and not state:
             continue
-        deleted = main is None or state.get("status") == "removed"   # definition gone; state.json and runs/ linger
+        deleted = main is None   # definition gone; state.json and runs/ linger (deleted.json = copy for Restore)
         main = main or {"op": state.get("op")}
         when = when or {"cron": state.get("cron"), "tz": state.get("tz")}
         ctl = _read_json(os.path.join(folder, tc.CONTROL_FILE)) or {}
@@ -205,6 +205,7 @@ def list_schedules(root):
         out.append({"id": sid, "op": main.get("op"), "args": _cap_args(main.get("args")), "note": main.get("note"), "timeout": main.get("timeout"),
                     "cron": when.get("cron"), "tz": when.get("tz"), "until": when.get("until"),
                     "status": "removed" if deleted else state.get("status", "pending"), "deleted": deleted,
+                    "restorable": deleted and os.path.exists(os.path.join(folder, tc.DELETED_FILE)),
                     "next_run": None if paused or deleted else state.get("next_run"),
                     "last_run_at": state.get("last_run_at"), "last_status": state.get("last_status"),
                     "run_count": state.get("run_count"), "last_error": state.get("last_error"),
@@ -684,7 +685,7 @@ def schedule_force_stop(root, sid, run, role):
     if tc.read_finished(folder) is not None:
         raise ScheduleConflict("that run already finished")
     msg = "force stopped from the %s dashboard: no agent was running it (agent crashed or restarted)" % role
-    res = {"status": "cancelled", "exit_code": None, "error": {"message": msg}, "schedule_id": sid,
+    res = {"status": "cancelled", "op": s["op"], "exit_code": None, "error": {"message": msg}, "schedule_id": sid,
            "scheduled_minute": run, "finished_at": tc.utcnow_iso()}
     tc.write_json_atomic(os.path.join(folder, tc.ERROR_FILE), {"status": "cancelled", "exit_code": None, "error": msg})
     tc.write_json_atomic(os.path.join(folder, tc.RESULT_FILE), res)
@@ -719,16 +720,8 @@ def schedule_signal(root, sid, stop, role):
 
 
 def schedule_remove(root, sid):
-    """Delete a schedule (definition first: the agent sees it vanish). True if it existed."""
-    sdir = tc.schedules_dir(root)
-    removed = False
-    for name in (tc.SCHEDULE_FILE, tc.MAIN_FILE, tc.CONTROL_FILE):
-        try:
-            os.remove(tc.id_file(sdir, sid, name))
-            removed = removed or name != tc.CONTROL_FILE
-        except FileNotFoundError:
-            pass
-    return removed
+    """Delete a schedule (definition first: the agent sees it vanish), keeping a copy to restore. True if it existed."""
+    return tc.remove_schedule(root, sid)
 
 
 def _post_allowed(handler):
@@ -751,8 +744,8 @@ def _do_post(self):
     except ValueError:
         n = 0
     raw = self.rfile.read(min(n, 10_000))
-    allowed = {"dev": ("/api/update", "/api/stop_agent", "/api/schedule_pause", "/api/schedule_delete",
-                      "/api/schedule_stop", "/api/schedule_retry", "/api/job_stop", "/api/job_rerun"), "prod": ("/api/approve", "/api/reject", "/api/schedule_pause", "/api/schedule_delete",
+    allowed = {"dev": ("/api/update", "/api/stop_agent", "/api/schedule_pause", "/api/schedule_delete", "/api/schedule_restore",
+                      "/api/schedule_stop", "/api/schedule_retry", "/api/job_stop", "/api/job_rerun"), "prod": ("/api/approve", "/api/reject", "/api/schedule_pause", "/api/schedule_delete", "/api/schedule_restore",
                        "/api/schedule_stop", "/api/schedule_retry", "/api/job_stop")}[s.role] \
         if s.role in ("dev", "prod") else ()
     if url.path not in allowed:
@@ -806,6 +799,16 @@ def _do_post(self):
             return self._json(dict(ok=True, **out))
         except ScheduleConflict as exc:
             return self._json({"error": str(exc)}, 409)
+        except (ValueError, TypeError) as exc:
+            return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    if url.path == "/api/schedule_restore":
+        try:   # puts the saved definition back (same id); the agent starts it afresh within seconds
+            sid = int(body.get("id"))
+            until = tc.restore_schedule(s.root, sid)
+            refresh_snapshot_schedules(s.root)
+            return self._json({"ok": True, "id": sid, "until": until})
         except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
         except OSError as exc:
@@ -993,7 +996,7 @@ async jobs(){const j=await api("jobs");return `<div class="tip">Newest ${j.lengt
  table(["ID","Op","State","Status","Queue","By","Created","Run","Rows","Note"],j.map(x=>`<tr class="click" onclick="job(${x.id})"><td>${x.id}</td><td>${esc(x.op)}</td><td>${pill(x.stopping&&x.state!=="finished"?"stopping":x.state)}</td><td>${x.status?pill(x.status):""}</td><td>${esc(x.queue)}</td><td>${esc(x.by)}</td><td title="${esc(x.created_at)}">${ago(x.created_at)}</td><td>${dur(x.duration_sec)}</td><td>${x.rows==null?"":x.rows+(x.truncated?" (cut)":"")}</td><td>${esc(x.note)}</td></tr>`))},
 async schedules(){const all=await api("schedules"),nd=all.filter(x=>x.deleted).length,nc=all.filter(isEnded).length,
  s=all.filter(x=>x.deleted?showDeleted:(isEnded(x)?showEnded:true));
- return `<p class="mut"><label><input type="checkbox" id="showend" ${showEnded?"checked":""} onchange="showEnded=this.checked;render()"> show completed schedules that will not run again (${nc})</label> &nbsp; <label><input type="checkbox" id="showdel" ${showDeleted?"checked":""} onchange="showDeleted=this.checked;render()"> show deleted schedules (${nd})</label></p>`+table(["ID","Op","Cron","Status","Next run","Last run","Runs","Last runs","Note","Enabled"],s.map(x=>`<tr class="click${x.deleted?" gone":""}" onclick="if(!event.target.closest('button'))sched(${x.id})"><td>${x.id}</td><td>${esc(x.op)}</td><td><code>${esc(x.cron)}</code> ${esc(x.tz)}<div>${esc(cronText(x.cron))}</div><div class="mut">until ${esc(x.until)}</div></td><td>${pill(x.paused?"paused":x.status)}${x.paused_reason?`<div class="mut">${esc(x.paused_reason)}</div>`:""}${x.last_error?`<div class="bad">${esc(JSON.stringify(x.last_error))}</div>`:""}</td><td>${x.next_run?esc(x.next_run):""}</td><td>${ago(x.last_run_at)} ${x.last_status?pill(x.last_status):""}</td><td>${x.run_count==null?"":x.run_count}</td><td>${x.runs.map(r=>pill(r.status)).join(" ")}</td><td>${esc(x.note)}</td><td style="white-space:nowrap">${x.deleted?`<span class="mut">deleted</span>`:`<button class="sw${off(x)?"":" on"}" role="switch" aria-checked="${!off(x)}" title="${x.status==="completed"?"Completed (run limit reached): click to enable it again":x.paused?"Paused: click to enable":"Enabled: click to pause"}" onclick="pauseSched(${x.id},${!off(x)})"><i></i>${off(x)?"Off":"On"}</button> ${x.running?`<button class="stp" title="Force stop the run in progress" onclick="stopSched(${x.id})">&#9632;</button>`:(x.runs.length&&x.runs[0].status!=="ok"&&!x.paused&&x.status==="active"?`<button class="rty" title="Run again now (last run: ${esc(x.runs[0].status)})" onclick="retrySched(${x.id})">&#8635; Retry</button>`:"")} <button class="del" title="Delete this schedule" aria-label="Delete schedule ${x.id}" onclick="delSched(${x.id})"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg></button>`}</td></tr>`),"No schedules.")},
+ return `<p class="mut"><label><input type="checkbox" id="showend" ${showEnded?"checked":""} onchange="showEnded=this.checked;render()"> show completed schedules that will not run again (${nc})</label> &nbsp; <label><input type="checkbox" id="showdel" ${showDeleted?"checked":""} onchange="showDeleted=this.checked;render()"> show deleted schedules (${nd})</label></p>`+table(["ID","Op","Cron","Status","Next run","Last run","Runs","Last runs","Note","Enabled"],s.map(x=>`<tr class="click${x.deleted?" gone":""}" onclick="if(!event.target.closest('button'))sched(${x.id})"><td>${x.id}</td><td>${esc(x.op)}</td><td><code>${esc(x.cron)}</code> ${esc(x.tz)}<div>${esc(cronText(x.cron))}</div><div class="mut">until ${esc(x.until)}</div></td><td>${pill(x.paused?"paused":x.status)}${x.paused_reason?`<div class="mut">${esc(x.paused_reason)}</div>`:""}${x.last_error?`<div class="bad">${esc(JSON.stringify(x.last_error))}</div>`:""}</td><td>${x.next_run?esc(x.next_run):""}</td><td>${ago(x.last_run_at)} ${x.last_status?pill(x.last_status):""}</td><td>${x.run_count==null?"":x.run_count}</td><td>${x.runs.map(r=>pill(r.status)).join(" ")}</td><td>${esc(x.note)}</td><td style="white-space:nowrap">${x.deleted?`<span class="mut">deleted</span> ${x.restorable?`<button class="rty" title="Restore this schedule (same id, op and cron)" onclick="restoreSched(${x.id})">&#8634; Restore</button>`:`<span class="mut" title="Deleted before backups existed">(cannot restore)</span>`}`:`<button class="sw${off(x)?"":" on"}" role="switch" aria-checked="${!off(x)}" title="${x.status==="completed"?"Completed (run limit reached): click to enable it again":x.paused?"Paused: click to enable":"Enabled: click to pause"}" onclick="pauseSched(${x.id},${!off(x)})"><i></i>${off(x)?"Off":"On"}</button> ${x.running?`<button class="stp" title="Force stop the run in progress" onclick="stopSched(${x.id})">&#9632;</button>`:(x.runs.length&&x.runs[0].status!=="ok"&&!x.paused&&x.status==="active"?`<button class="rty" title="Run again now (last run: ${esc(x.runs[0].status)})" onclick="retrySched(${x.id})">&#8635; Retry</button>`:"")} <button class="del" title="Delete this schedule" aria-label="Delete schedule ${x.id}" onclick="delSched(${x.id})"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg></button>`}</td></tr>`),"No schedules.")},
 async stats(){const s=await api("stats");const ops=Object.entries(s.operations);
  const mx=Math.max(1,...ops.map(([,o])=>o.run_sec.p95||0));
  return `<h2>Operations (all recorded jobs)</h2>`+table(["Op","Count","Success","Queue p50","Approval p50","Run p50","Run p95","Rows p50","Max result","Cut"],ops.map(([k,o])=>`<tr><td>${esc(k)}</td><td>${o.count}</td><td class="${o.success_rate==null?"":o.success_rate<.9?"bad":"ok"}">${o.success_rate==null?"":(o.success_rate*100).toFixed(0)+"%"}</td><td>${dur(o.queue_wait_sec.p50)}</td><td>${dur(o.approval_wait_sec.p50)}</td><td>${dur(o.run_sec.p50)}</td><td><div class="bar"><i style="width:${((o.run_sec.p95||0)/mx*100).toFixed(0)}%"></i></div>${dur(o.run_sec.p95)}</td><td>${o.rows_p50==null?"":o.rows_p50}</td><td>${kb(o.result_bytes_max)}</td><td>${o.truncated||""}</td></tr>`),"No data yet (the MCP server syncs results into jobs.db).")+
@@ -1072,6 +1075,10 @@ async function stopAgent(inst,now){
  catch(e){alert(e.message)}}
 async function pauseSched(id,paused){
  try{const r=await fetch("/api/schedule_pause",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id,paused:paused})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
+ catch(e){alert(e.message)}}
+async function restoreSched(id){if(!confirm("Restore schedule "+id+"? It starts again from run 0 (if its end date has passed it runs 7 more days)."))return;
+ try{const r=await fetch("/api/schedule_restore",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
  catch(e){alert(e.message)}}
 async function sigSched(id,what){

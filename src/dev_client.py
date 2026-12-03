@@ -360,15 +360,7 @@ def schedule_add(root, cron, op, args=None, days=7, tz="local", timeout=600, not
 
 
 def schedule_remove(root, sid):
-    sdir = tc.schedules_dir(root)
-    removed = False
-    for name in (tc.SCHEDULE_FILE, tc.MAIN_FILE, tc.CONTROL_FILE):  # definition first: the agent sees it vanish
-        try:
-            os.remove(tc.id_file(sdir, sid, name))
-            removed = removed or name != tc.CONTROL_FILE
-        except FileNotFoundError:
-            pass
-    return removed
+    return tc.remove_schedule(root, sid)      # keeps deleted.json so the dashboard can restore it
 
 
 _DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)\s*([smhdw])", re.I)

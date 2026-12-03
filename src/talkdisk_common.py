@@ -58,12 +58,13 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 LAYOUT_VERSION = 2
 JOBS = "jobs"
 MAIN_FILE, SCHEDULE_FILE, CONTROL_FILE = "main.json", "schedule.json", "control.json"
 PING_FILE, PONG_FILE, QUEUE_FILE, STOP_FILE = "ping.json", "pong.json", "queue.json", "stop.json"
+DELETED_FILE = "deleted.json"   # schedules/<id>/deleted.json: copy of the definition kept when a schedule is deleted, so it can be restored
 REARM_FILE = "rearm.json"       # schedules/<id>/rearm.json: "enable a completed schedule again" (dashboard switch); the agent consumes it
 RETRY_FILE = "retry.json"       # schedules/<id>/retry.json: "run this schedule once now" (dashboard Retry); stop.json there = force stop
 STATE_FILE, RESULT_FILE, ERROR_FILE, LOG_FILE, FINISHED_FILE = (
@@ -447,6 +448,46 @@ def write_text_atomic(path, text):
         fh.write(text)
         fh.flush()
     os.replace(tmp, path)
+
+
+def remove_schedule(root, sid):
+    """Delete a schedule: keep a copy of its definition (deleted.json) so it can be restored, then remove the
+    definition (schedule.json first: the agent sees it vanish). True if it existed."""
+    sdir = schedules_dir(root)
+    main, when = (read_json(id_file(sdir, sid, n)) if os.path.exists(id_file(sdir, sid, n)) else None
+                  for n in (MAIN_FILE, SCHEDULE_FILE))
+    if main is not None and when is not None:
+        write_json_atomic(id_file(sdir, sid, DELETED_FILE), {"main": main, "schedule": when, "deleted_at": utcnow_iso()})
+    removed = False
+    for name in (SCHEDULE_FILE, MAIN_FILE, CONTROL_FILE):
+        try:
+            os.remove(id_file(sdir, sid, name))
+            removed = removed or name != CONTROL_FILE
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def restore_schedule(root, sid, extend_days=7):
+    """Bring a deleted schedule back from deleted.json (same id, same op, arguments and cron). If its end date has
+    passed it runs for `extend_days` more days. The agent starts it afresh (run count 0). Raises ValueError when
+    there is nothing to restore (never deleted, already restored, or deleted before backups existed)."""
+    sdir = schedules_dir(root)
+    if os.path.exists(id_file(sdir, sid, SCHEDULE_FILE)):
+        raise ValueError("schedule %s is not deleted" % sid)
+    path = id_file(sdir, sid, DELETED_FILE)
+    bak = read_json(path) if os.path.exists(path) else None
+    if not bak or not bak.get("main") or not bak.get("schedule"):
+        raise ValueError("schedule %s has no saved definition to restore (deleted before backups existed)" % sid)
+    main, when = bak["main"], dict(bak["schedule"])
+    until = parse_iso(when["until"]) if when.get("until") else None
+    now = datetime.now(timezone.utc)
+    if until is None or until <= now:
+        when["until"] = (now + timedelta(days=extend_days)).isoformat(timespec="seconds")
+    write_json_atomic(id_file(sdir, sid, MAIN_FILE), main)
+    write_json_atomic(id_file(sdir, sid, SCHEDULE_FILE), when)       # last = the commit
+    os.remove(path)
+    return when["until"]
 
 
 def read_json(path):
