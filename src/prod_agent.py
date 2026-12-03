@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import talkdisk_common as tc
@@ -322,6 +323,10 @@ class Agent:
         self._wait_meta = {}            # job id -> (created_at, queue time limit): read once per waiting job
         self._last_nonce = self._last_answered_nonce()
         self.restart_requested = False  # set after a successful agent.update: main() exits so the launcher relaunches
+        self.instance = uuid.uuid4().hex[:8]  # names this process in agents/<instance>.json (see `agents`)
+        self.started_at = tc.utcnow_iso()
+        self.stop_mode = None           # "graceful" | "now" once an operator asked this agent to exit
+        self._stop_at = None            # monotonic time the stop request was first seen
 
     # -- policy
     def allowed(self, op):
@@ -460,7 +465,7 @@ class Agent:
         while True:
             with self._lock:  # choose AND claim under the lock: a stop/promote from the ping thread cannot race
                 waiting = self._waiting()
-                if not waiting:
+                if not waiting or self.stop_mode:  # asked to exit: finish what runs, take nothing new
                     return
                 jid = self.run_order(waiting, self._streak)[0]
                 from_priority = self._queue_name(jid) == "priority"
@@ -557,13 +562,62 @@ class Agent:
             return None
 
     def heartbeat(self):
+        now = tc.utcnow_iso()
         tc.write_text_atomic(os.path.join(self.root, "agent.heartbeat"),
-                             "%s %s layout=%d\n" % (tc.utcnow_iso(), socket.gethostname(), tc.LAYOUT_VERSION))
+                             "%s %s layout=%d instance=%s pid=%d\n" % (
+                                 now, socket.gethostname(), tc.LAYOUT_VERSION, self.instance, os.getpid()))
+        self.register(now)
+
+    def register(self, now=None, status=None):
+        """agents/<instance>.json: this process, rewritten every tick. Several fresh files = duplicate agents."""
+        with self._lock:
+            cur = dict(self.current) if self.current else None
+        os.makedirs(tc.agents_dir(self.root), exist_ok=True)
+        tc.write_json_atomic(tc.agent_file(self.root, self.instance), {
+            "instance": self.instance, "pid": os.getpid(), "host": socket.gethostname(),
+            "user": getpass.getuser(), "agent_version": AGENT_VERSION, "layout": tc.LAYOUT_VERSION,
+            "started_at": self.started_at, "heartbeat": now or tc.utcnow_iso(), "running": cur,
+            "status": status or ("stopping" if self.stop_mode else "running"), "stop_mode": self.stop_mode,
+            "cwd": os.getcwd(), "python": sys.executable})
+
+    def unregister(self):
+        for f in (tc.agent_file(self.root, self.instance), tc.agent_stop_file(self.root, self.instance)):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+    def check_stop_request(self):
+        """agents/<instance>.stop.json (from DEV or `stop-agent`): exit gracefully (finish the running job) or
+        now (kill it). If an exit "now" has not happened within 30 s the process is ended outright."""
+        try:
+            req = tc.read_json(tc.agent_stop_file(self.root, self.instance))
+        except (FileNotFoundError, ValueError):
+            return
+        mode = "now" if req.get("mode") == "now" else "graceful"
+        if self.stop_mode is None or (mode == "now" and self.stop_mode != "now"):
+            first = self.stop_mode is None
+            self.stop_mode = mode
+            self._stop_at = time.monotonic()
+            log(self.root, "STOP AGENT instance=%s mode=%s by=%s" % (self.instance, mode, req.get("by")))
+            if mode == "now":
+                with self._lock:
+                    for ctl in list(self._runs.values()):
+                        ctl.stop("agent %s stopped by %s" % (self.instance, req.get("by") or "an operator"))
+            if first:
+                self.register()
+        if mode == "now" and time.monotonic() - self._stop_at > 30:
+            log(self.root, "EXIT agent %s did not stop in 30 s: ending the process" % self.instance)
+            self.unregister()
+            os._exit(1)
 
     def background_tick(self):
         """Heartbeat and ping answering. Runs on its own thread so DEV still gets a pong (and the heartbeat
         stays fresh) while a long job occupies the main loop."""
         self.heartbeat()
+        self.check_stop_request()
+        if self.stop_mode:
+            return  # an agent that is leaving must not answer pings or run schedules: its replacement does
         self.handle_ping()
         self.enforce_stop_files()
 
@@ -1116,8 +1170,146 @@ def approval_cli(argv):
     return 0
 
 
+# ------------------------------------------------------------- which agents are running (agents / stop-agent / kill)
+
+AGENT_CLI_WORDS = ("approvals", "approve", "reject", "agents", "stop-agent", "kill")
+
+
+def local_agent_processes():
+    """prod_agent.py main-loop processes on THIS machine, found in the OS process list (so agents from code that
+    predates the agents/ registry show up too). [{pid, ppid, cmdline}], this process and CLI calls excluded."""
+    procs = []
+    try:
+        if os.name == "nt":
+            ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'prod_agent' } | "
+                  "Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress")
+            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                                 timeout=60).stdout.strip()
+            rows = json.loads(out) if out else []
+            rows = [rows] if isinstance(rows, dict) else rows
+            procs = [{"pid": r["ProcessId"], "ppid": r["ParentProcessId"], "cmdline": r.get("CommandLine") or ""}
+                     for r in rows]
+        else:
+            out = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=30).stdout
+            for line in out.splitlines():
+                parts = line.split(None, 2)
+                if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                    procs.append({"pid": int(parts[0]), "ppid": int(parts[1]), "cmdline": parts[2]})
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    keep = []
+    for p in procs:
+        words = p["cmdline"].replace('"', " ").split()
+        if p["pid"] == os.getpid() or not any(w.endswith("prod_agent.py") for w in words):
+            continue
+        if any(w in AGENT_CLI_WORDS for w in words) or not any(w.lower().endswith("python.exe") or "python" in
+                                                               os.path.basename(w).lower() for w in words):
+            continue
+        keep.append(p)
+    # a venv launcher stub and the real interpreter share one command line: keep the child (its pid is the one
+    # the agent registers)
+    pids = {p["pid"] for p in keep}
+    return [p for p in keep if not any(q["ppid"] == p["pid"] and q["cmdline"] == p["cmdline"] for q in keep)
+            or p["pid"] not in pids]
+
+
+def kill_pid(pid):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=20)
+    else:
+        os.kill(pid, signal.SIGTERM)
+
+
+def agents_report(root):
+    """Registry entries (what each agent says about itself) next to the OS processes on this machine."""
+    reg = tc.list_agents(root)
+    here = socket.gethostname()
+    procs = {p["pid"]: p for p in local_agent_processes()}
+    rows = []
+    for a in reg:
+        mine = a.get("host") == here
+        rows.append(dict(a, local=mine, process_found=(a.get("pid") in procs) if mine else None))
+    registered = {a.get("pid") for a in reg if a.get("host") == here}
+    unregistered = [p for pid, p in procs.items() if pid not in registered]
+    return {"this_host": here, "agents": rows, "unregistered_local_processes": unregistered,
+            "fresh_agents": len([a for a in reg if a["alive"]]) + len(unregistered)}
+
+
+def agent_cli(argv):
+    ap = argparse.ArgumentParser(prog="prod_agent.py", description="Which agents run on this shared folder, and stop extras")
+    ap.add_argument("--root", help="shared folder (or env %s)" % tc.ROOT_ENV)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("agents", help="list running agents (registry + local processes); more than one = duplicates")
+    p = sub.add_parser("stop-agent", help="ask one agent instance to exit (it finishes its running job unless --now)")
+    p.add_argument("instance")
+    p.add_argument("--now", action="store_true", help="kill the running job too")
+    p.add_argument("--wait", type=float, default=20)
+    p = sub.add_parser("kill", help="end an agent process on THIS machine by pid (for one that ignores stop-agent, "
+                                    "or an old version without the registry)")
+    p.add_argument("pid", type=int)
+    p.add_argument("--yes", action="store_true")
+    a = ap.parse_args(argv)
+    root = tc.resolve_root(a.root)
+    tc.ensure_layout(root)
+    if a.cmd == "agents":
+        rep = agents_report(root)
+        print("%d agent(s) running on %s (this machine: %s)%s" % (
+            rep["fresh_agents"], root, rep["this_host"], "   <-- MORE THAN ONE: stop the extras" if rep["fresh_agents"] > 1 else ""))
+        for x in rep["agents"]:
+            run = x.get("running")
+            print("  %-8s pid=%-6s %-14s %-9s v%s started %s hb %ss ago%s%s" % (
+                x["instance"], x.get("pid"), x.get("host"), "alive" if x["alive"] else "STALE",
+                x.get("agent_version"), x.get("started_at"), x["age_sec"],
+                " running job #%s %s" % (run.get("id"), run.get("op")) if run else "",
+                " [stop requested: %s]" % x.get("stop_mode") if x.get("stopping") else ""))
+        for p in rep["unregistered_local_processes"]:
+            print("  UNREGISTERED pid=%-6s %s   (old agent version, or cannot write the share)" % (p["pid"], p["cmdline"][:150]))
+        if not rep["agents"] and not rep["unregistered_local_processes"]:
+            print("  none")
+        return 0
+    if a.cmd == "stop-agent":
+        try:
+            tc.request_agent_stop(root, a.instance, "now" if a.now else "graceful", getpass.getuser())
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        print("stop requested for %s (%s); waiting up to %ds..." % (a.instance, "now" if a.now else "graceful", a.wait))
+        deadline = time.time() + a.wait
+        while time.time() < deadline:
+            if not os.path.exists(tc.agent_file(root, a.instance)):
+                print("agent %s has exited" % a.instance)
+                return 0
+            time.sleep(0.5)
+        print("agent %s is still running (a busy job is finished first; use --now, or `kill <pid>` on its machine)" % a.instance)
+        return 1
+    procs = {p["pid"]: p for p in local_agent_processes()}
+    if a.pid not in procs:
+        raise SystemExit("pid %d is not a prod_agent.py process on this machine (see `agents`)" % a.pid)
+    print("will end pid %d: %s" % (a.pid, procs[a.pid]["cmdline"][:200]))
+    print("a job it is running is NOT finished: the next agent start reports it as error (not re-run)")
+    if not a.yes:
+        if not sys.stdin.isatty():
+            raise SystemExit("refusing to kill non-interactively without --yes")
+        if input("Type 'kill' to end it: ").strip() != "kill":
+            print("not killed")
+            return 1
+    kill_pid(a.pid)
+    for x in tc.list_agents(root, forget_old=False):
+        if x.get("pid") == a.pid and x.get("host") == socket.gethostname():
+            for f in (tc.agent_file(root, x["instance"]), tc.agent_stop_file(root, x["instance"])):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+    log(root, "KILL pid=%d by %s" % (a.pid, getpass.getuser()))
+    print("ended pid %d" % a.pid)
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("agents", "stop-agent", "kill") or (
+            len(argv) > 2 and argv[0] == "--root" and argv[2] in ("agents", "stop-agent", "kill")):
+        return agent_cli(argv)
     if argv and argv[0] in ("approvals", "approve", "reject") or (
             len(argv) > 2 and argv[0] == "--approval-dir" and argv[2] in ("approvals", "approve", "reject")):
         return approval_cli(argv)
@@ -1152,8 +1344,8 @@ def main(argv=None):
                   tuple(p.strip() for p in a.approval_ops.split(",") if p.strip()),
                   Approvals(a.approval_dir, root), a.approval_timeout, a.max_schedule_days,
                   a.job_timeout, a.queue_timeout)
-    log(root, "START host=%s allow=%s approval=%s schedules=%s ops=%d" % (
-        socket.gethostname(), ",".join(allow), a.approval, "off" if a.no_schedules else "on",
+    log(root, "START instance=%s pid=%d host=%s allow=%s approval=%s schedules=%s ops=%d" % (
+        agent.instance, os.getpid(), socket.gethostname(), ",".join(allow), a.approval, "off" if a.no_schedules else "on",
         len([o for o in talkdisk_ops.OPS if agent.allowed(o)])))
     agent.recover()
     if not a.once:
@@ -1164,12 +1356,16 @@ def main(argv=None):
                 agent.background_tick()
             agent.process_inbox()
             agent.process_approvals()
-            if not a.no_schedules:
+            if not a.no_schedules and not agent.stop_mode:
                 agent.process_schedules()
         except Exception as exc:  # noqa: BLE001 - keep the agent alive (e.g. share blip)
             log_loop_error(root, exc)
         if a.once:
             break
+        if agent.stop_mode:
+            log(root, "EXIT agent %s stopped on request (%s)" % (agent.instance, agent.stop_mode))
+            agent.unregister()
+            return 0
         if agent.restart_requested:
             log(root, "EXIT %d: restarting to run the updated code" % talkdisk_update.RESTART_EXIT_CODE)
             return talkdisk_update.RESTART_EXIT_CODE

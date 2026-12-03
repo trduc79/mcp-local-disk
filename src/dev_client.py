@@ -227,6 +227,28 @@ def stop_task(root, task_id, reason="", timeout=15.0):
     return res
 
 
+def list_agents(root):
+    """Every prod agent process that registered in agents/ (alive = heartbeat under 30 s). More than one alive
+    agent on one shared folder is a mistake: stop the extras with stop_agent."""
+    return tc.list_agents(root)
+
+
+def stop_agent(root, instance, now=False, wait=20.0, poll=0.5):
+    """Ask ONE agent instance to exit by writing agents/<instance>.stop.json (no ping: with duplicate agents the
+    single pong file is ambiguous). Graceful (default): it finishes the job it is running and takes no new one.
+    now=True: the running job is killed (status cancelled) too. Waits up to `wait` s for the agent to leave."""
+    tc.request_agent_stop(root, instance, "now" if now else "graceful", getpass.getuser())
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        if not os.path.exists(tc.agent_file(root, instance)):
+            return {"ok": True, "instance": instance, "exited": True, "mode": "now" if now else "graceful"}
+        time.sleep(poll)
+    return {"ok": True, "instance": instance, "exited": False, "mode": "now" if now else "graceful",
+            "note": "stop requested but the agent is still running: it finishes its current job first (use now=True), "
+                    "or it is an old version without this feature or is hung: on the prod machine run "
+                    "`python src/prod_agent.py agents` then `kill <pid>`"}
+
+
 def agent_status(root):
     info = {"root": root}
     try:
@@ -238,6 +260,12 @@ def agent_status(root):
             info["layout_mismatch"] = "agent uses layout %s, DEV expects %s: update PROD" % (layout, tc.LAYOUT_VERSION)
     except (FileNotFoundError, ValueError):
         info.update(agent_alive=False, heartbeat=None)
+    agents = [a for a in list_agents(root) if a["alive"]]
+    info["agents"] = [{k: a.get(k) for k in ("instance", "pid", "host", "agent_version", "started_at", "status",
+                                             "running")} for a in agents]
+    if len(agents) > 1:
+        info["duplicate_agents"] = ("%d agents are alive on this shared folder; stop the extras (dev_client.py "
+                                    "stop-agent <instance>)" % len(agents))
     counts = tc.count_states(tc.jobs_dir(root))
     info.update(inbox=counts["queued"], running=counts["running"], done=counts["finished"],
                 pending_approval=counts["awaiting_approval"])
@@ -495,6 +523,11 @@ def main():
         p = sub.add_parser(qn, help=qh); p.add_argument("id", type=int); p.add_argument("--timeout", type=float, default=10.0)
     p = sub.add_parser("stop", help="stop a running task (kill) or cancel a waiting one")
     p.add_argument("id", type=int); p.add_argument("--reason", default=""); p.add_argument("--timeout", type=float, default=15.0)
+    sub.add_parser("agents", help="list the prod agents running on the shared folder (more than one = duplicates)")
+    p = sub.add_parser("stop-agent", help="ask one prod agent instance to exit (see `agents`)")
+    p.add_argument("instance")
+    p.add_argument("--now", action="store_true", help="kill the job it is running instead of letting it finish")
+    p.add_argument("--wait", type=float, default=20.0)
     p = sub.add_parser("log", help="show the live log of a job (-f to follow until it finishes)")
     p.add_argument("id", type=int); p.add_argument("-n", type=int, default=50)
     p.add_argument("-f", "--follow", action="store_true")
@@ -539,6 +572,13 @@ def main():
             res = task_status(root, a.id, a.timeout) if a.id is not None else ping(root, a.timeout)
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
+        if a.cmd == "agents":
+            print(json.dumps(list_agents(root), indent=2))
+            return 0
+        if a.cmd == "stop-agent":
+            res = stop_agent(root, a.instance, a.now, a.wait)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("exited") else 1
         if a.cmd == "stop":
             res = stop_task(root, a.id, a.reason, a.timeout)
             print(json.dumps(res, indent=2))

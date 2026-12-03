@@ -233,7 +233,7 @@ def overview(root, role):
         by_status[j.get("status") or "unknown"] = by_status.get(j.get("status") or "unknown", 0) + 1
     scheds = list_schedules(root)
     info = {"role": role, "root": root, "now": tc.utcnow_iso(), "host": socket.gethostname(),
-            "agent": heartbeat(root), "counts": counts, "running": running,
+            "agent": heartbeat(root), "agents_alive": agents_info(root)["alive"], "counts": counts, "running": running,
             "recent_by_status": by_status, "schedules": len(scheds),
             "schedules_paused": len([s for s in scheds if s["paused"]]),
             "schedules_failing": len([s for s in scheds if s.get("last_error")]),
@@ -253,6 +253,14 @@ def overview(root, role):
     info["disk"] = {"free_gb": round(du.free / 1e9, 1), "total_gb": round(du.total / 1e9, 1)}
     info["python"] = sys.version.split()[0]
     return info
+
+
+def agents_info(root):
+    """Agents registered in agents/ (more than one alive = duplicates). Read-only; no paths or environment."""
+    keep = ("instance", "pid", "host", "user", "agent_version", "started_at", "heartbeat", "age_sec", "alive",
+            "status", "stop_mode", "stopping", "running")
+    ags = [{k: a.get(k) for k in keep} for a in tc.list_agents(root)]
+    return {"agents": ags, "alive": len([a for a in ags if a["alive"]])}
 
 
 # ------------------------------------------------------------------ DEV only
@@ -418,6 +426,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(list_schedules(s.root))
             if name == "prod_requests":
                 return self._json(list_prod_requests(s.root))
+            if name == "agents":
+                return self._json(agents_info(s.root))
             if name == "agent_log":
                 return self._json({"lines": _tail_file(os.path.join(s.root, "agent.log"))})
             if s.role == "dev":
@@ -458,17 +468,30 @@ def _post_allowed(handler):
 def _do_post(self):
     s = self.server
     url = urlparse(self.path)
-    if s.role != "dev" or url.path != "/api/update":
+    try:   # always consume the body first: answering without reading it can reset the client's connection
+        n = max(0, int(self.headers.get("Content-Length") or 0))
+    except ValueError:
+        n = 0
+    raw = self.rfile.read(min(n, 10_000))
+    if s.role != "dev" or url.path not in ("/api/update", "/api/stop_agent"):
         return self._json({"error": "not implemented"}, 501)     # prod has no write endpoint at all
     if not _post_allowed(self):
         return self._json({"error": "forbidden"}, 403)
     try:
-        n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(min(n, 10_000)) or b"{}")
+        body = json.loads(raw or b"{}")
         if not isinstance(body, dict):
             raise ValueError
     except ValueError:
         return self._json({"error": "bad request"}, 400)
+    if url.path == "/api/stop_agent":
+        try:   # writes agents/<instance>.stop.json only; the agent itself does the stopping
+            tc.request_agent_stop(s.root, str(body.get("instance") or ""), "now" if body.get("now") else "graceful",
+                                  "dashboard")
+            return self._json({"ok": True, "instance": body.get("instance"), "mode": "now" if body.get("now") else "graceful"})
+        except ValueError as exc:
+            return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
     if not s.deploy_lock.acquire(blocking=False):
         return self._json({"error": "an update is already being built"}, 409)
     try:
@@ -576,7 +599,7 @@ dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0}dt{c
 <main id="main"></main><aside id="drawer"></aside>
 <script>
 const ROLE="__ROLE__",TOKEN="__TOKEN__";
-const TABS=[["overview","Overview"],["jobs","Jobs"],["schedules","Schedules"]]
+const TABS=[["overview","Overview"],["agents","Agents"],["jobs","Jobs"],["schedules","Schedules"]]
  .concat(ROLE==="dev"?[["stats","Stats"],["history","History"],["requests","From prod"],["deploy","Deploy"]]:[["approvals","Approvals"],["requests","To dev"],["log","Agent log"],["config","Config"]]);
 let tab=location.hash.slice(1)||"overview";if(!TABS.some(t=>t[0]===tab))tab="overview";
 const $=s=>document.querySelector(s);
@@ -596,6 +619,7 @@ async overview(){const o=await api("overview"),a=o.agent,c=o.counts;let h="";
  if(!a.alive)h+=`<div class="banner">Prod agent is not alive${a.heartbeat?` (last heartbeat ${ago(a.heartbeat)})`:" (no heartbeat file yet)"}. Jobs will wait in the queue.</div>`;
  if(a.heartbeat&&!a.layout_ok)h+=`<div class="banner">Agent folder layout ${a.layout} differs from this code: update PROD.</div>`;
  if(o.last_agent_error)h+=`<div class="banner warn">Last agent error: <pre>${esc(JSON.stringify(o.last_agent_error,null,2))}</pre></div>`;
+ if(o.agents_alive>1)h+=`<div class="banner">${o.agents_alive} agents are alive on this shared folder: <a href="#agents" onclick="go('agents')">see the Agents tab</a> and stop the extras.</div>`;
  if(c.awaiting_approval)h+=`<div class="banner warn">${c.awaiting_approval} job(s) waiting for a person on PROD to approve.</div>`;
  h+=`<div class="grid">`+card("Agent",a.alive?"alive":"down",a.heartbeat?"heartbeat "+ago(a.heartbeat)+(a.host?" · "+esc(a.host):""):"",a.alive?"ok":"bad")
   +card("Queued",c.queued,"waiting for the agent",c.queued?"warn":"")+card("Running",c.running,o.running.map(j=>"#"+j.id+" "+esc(j.op)).join(", "))
@@ -607,6 +631,11 @@ async overview(){const o=await api("overview"),a=o.agent,c=o.counts;let h="";
  h+=`<h2>Recent results (last ${st.reduce((n,x)=>n+x[1],0)} finished jobs)</h2><p>${st.length?st.map(([k,v])=>pill(k)+" "+v).join(" &nbsp; "):'<span class="mut">none</span>'}</p>`;
  h+=`<h2>This machine</h2>`+dl({role:o.role,host:o.host,shared_folder:o.root,python:o.python,code_version:o.code_version,installed_package:o.installed})
  return h},
+async agents(){const d=await api("agents"),A=d.agents;let h="";
+ if(d.alive>1)h+=`<div class="banner">${d.alive} agents are alive on this shared folder. Only one should run: stop the extras${ROLE==="dev"?" below":" (on the prod machine: <code>python src/prod_agent.py agents</code>, then <code>stop-agent &lt;instance&gt;</code>)"}.</div>`;
+ if(!d.alive)h+=`<div class="banner warn">No registered agent is alive. An agent from older code does not register: check the Overview heartbeat.</div>`;
+ h+=`<div class="tip">Each agent process registers itself here every second. Old, stopped entries disappear after a day. ${ROLE==="dev"?"<b>Stop</b> lets the agent finish its running job and exit; <b>Stop now</b> kills the job too.":"Stopping is done from DEV or the prod CLI."}</div>`;
+ return h+table(["Instance","State","Host","PID","Version","Started","Heartbeat","Running"].concat(ROLE==="dev"?[""]:[]),A.map(a=>`<tr><td><code>${esc(a.instance)}</code></td><td>${a.stopping?pill("stopping","warn"):a.alive?pill("alive","ok"):pill("stale","bad")}</td><td>${esc(a.host)}</td><td>${a.pid}</td><td>${esc(a.agent_version)}</td><td>${ago(a.started_at)}</td><td>${Math.round(a.age_sec)}s ago</td><td>${a.running?"#"+a.running.id+" "+esc(a.running.op):""}</td>`+(ROLE==="dev"?`<td>${a.stopping?"":`<button onclick="stopAgent('${esc(a.instance)}',false)">Stop</button> <button onclick="stopAgent('${esc(a.instance)}',true)">Stop now</button>`}</td>`:"")+`</tr>`),"No agent has registered yet.")},
 async jobs(){const j=await api("jobs");return `<div class="tip">Newest ${j.length} jobs in the shared folder. Click a row for the log and error. Result data is never shown here.</div>`+
  table(["ID","Op","State","Status","Queue","By","Created","Run","Rows","Note"],j.map(x=>`<tr class="click" onclick="job(${x.id})"><td>${x.id}</td><td>${esc(x.op)}</td><td>${pill(x.stopping&&x.state!=="finished"?"stopping":x.state)}</td><td>${x.status?pill(x.status):""}</td><td>${esc(x.queue)}</td><td>${esc(x.by)}</td><td title="${esc(x.created_at)}">${ago(x.created_at)}</td><td>${dur(x.duration_sec)}</td><td>${x.rows==null?"":x.rows+(x.truncated?" (cut)":"")}</td><td>${esc(x.note)}</td></tr>`))},
 async schedules(){const s=await api("schedules");return table(["ID","Op","Cron","Status","Next run","Last run","Runs","Last runs","Note"],s.map(x=>`<tr><td>${x.id}</td><td>${esc(x.op)}</td><td><code>${esc(x.cron)}</code> ${esc(x.tz)}<div class="mut">until ${esc(x.until)}</div></td><td>${pill(x.paused?"paused":x.status)}${x.paused_reason?`<div class="mut">${esc(x.paused_reason)}</div>`:""}${x.last_error?`<div class="bad">${esc(JSON.stringify(x.last_error))}</div>`:""}</td><td>${x.next_run?esc(x.next_run):""}</td><td>${ago(x.last_run_at)} ${x.last_status?pill(x.last_status):""}</td><td>${x.run_count==null?"":x.run_count}</td><td>${x.runs.map(r=>pill(r.status)).join(" ")}</td><td>${esc(x.note)}</td></tr>`),"No schedules.")},
@@ -640,6 +669,11 @@ async function job(id){const d=$("#drawer");d.className="open";d.innerHTML="Load
  try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
   `<h2>Arguments</h2><pre>${esc(JSON.stringify(j.args,null,2))}</pre>`+(j.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(j.error,null,2))}</pre>`:"")+`<h2>Log</h2><pre>${esc((j.log||[]).join("\n")||"(empty)")}</pre>`}
  catch(e){d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><p class="bad">${esc(e.message)}</p>`}}
+async function stopAgent(inst,now){
+ if(!confirm("Stop prod agent "+inst+(now?" NOW (its running job is killed)":" (it finishes its running job first)")+"?"))return;
+ try{const r=await fetch("/api/stop_agent",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({instance:inst,now:now})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
+ catch(e){alert(e.message)}}
 async function pushProd(){const f=$("#dforce").checked;
  if(!confirm("Deploy this machine's code to PROD"+(f?" (force)":"")+"? The prod agent will restart."))return;
  const b=$("#dgo"),m=$("#dmsg");b.disabled=true;m.textContent="building and queueing...";

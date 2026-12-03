@@ -21,6 +21,11 @@ which both machines see:
       ping.json / pong.json         DEV asks, PROD answers (one writer each): ping, task status, promote/demote
                                     {nonce, action, id?} -> {nonce, ok, pong?, ...}. Answered by a background
                                     thread, so it works while a long job runs.
+      agents/<instance>.json        PROD one file per RUNNING agent process (pid, host, version, started_at,
+                                    heartbeat, current job), rewritten every second by that agent only. More than
+                                    one fresh file = duplicate agents. Removed when the agent exits cleanly
+      agents/<instance>.stop.json   IN   written by DEV (or prod_agent.py stop-agent) to ask THAT agent to exit:
+                                    {mode: "graceful" | "now", by, at}
       agent.log                     PROD agent audit log
       agent.last_error.json         last error the agent loop hit (shown by prod_status)
       to_dev/<id>/                  reverse channel, PROD -> DEV request; same files, roles swapped
@@ -109,8 +114,67 @@ def channel_dirs(root):
     return (jobs_dir(root), to_dev_dir(root))
 
 
+AGENTS = "agents"
+AGENT_FRESH_SEC = 30     # a registry entry older than this belongs to an agent that is gone or stuck
+AGENT_FORGET_SEC = 86400  # ... and one older than this is deleted by whoever lists the agents
+
+
+def agents_dir(root):
+    return os.path.join(root, AGENTS)
+
+
+def agent_file(root, instance):
+    return os.path.join(agents_dir(root), "%s.json" % instance)
+
+
+def agent_stop_file(root, instance):
+    return os.path.join(agents_dir(root), "%s.stop.json" % instance)
+
+
+def list_agents(root, forget_old=True):
+    """Every agent registry entry, newest heartbeat first. Each gets alive (fresh heartbeat), age_sec and
+    stopping (a stop request is waiting). Entries of agents that died without cleaning up are removed after
+    a day."""
+    out = []
+    try:
+        names = os.listdir(agents_dir(root))
+    except OSError:
+        return out
+    now = datetime.now(timezone.utc)
+    for n in names:
+        if not n.endswith(".json") or n.endswith(".stop.json"):
+            continue
+        path = os.path.join(agents_dir(root), n)
+        try:
+            info = read_json(path)
+            age = (now - parse_iso(info["heartbeat"])).total_seconds()
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # being rewritten right now, or not ours
+        if forget_old and age > AGENT_FORGET_SEC:
+            for f in (path, agent_stop_file(root, n[:-5])):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            continue
+        info.update(age_sec=round(age, 1), alive=age < AGENT_FRESH_SEC,
+                    stopping=os.path.exists(agent_stop_file(root, info.get("instance") or n[:-5])))
+        out.append(info)
+    return sorted(out, key=lambda a: a["heartbeat"], reverse=True)
+
+
+def request_agent_stop(root, instance, mode="graceful", by=""):
+    """Ask one agent instance to exit. graceful: finish the running job first, take no new one.
+    now: kill the running job (status cancelled) and exit."""
+    if mode not in ("graceful", "now"):
+        raise ValueError("mode must be graceful or now")
+    if not os.path.exists(agent_file(root, instance)):
+        raise ValueError("unknown agent instance %r (see the agents list)" % instance)
+    write_json_atomic(agent_stop_file(root, instance), {"mode": mode, "by": by, "at": utcnow_iso()})
+
+
 def ensure_layout(root):
-    for d in (jobs_dir(root), to_dev_dir(root), schedules_dir(root)):
+    for d in (jobs_dir(root), to_dev_dir(root), schedules_dir(root), agents_dir(root)):
         os.makedirs(d, exist_ok=True)
     marker = os.path.join(root, "layout.json")
     if not os.path.exists(marker):
