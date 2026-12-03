@@ -1,7 +1,18 @@
 [project]
 name = "mcp-talking-disk"
 version = "0.1.0"
-description = "Add your description here"
+description = "File-based bridge letting a dev AI harness run a fixed catalog of read-only operations on prod"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.9"
 dependencies = []
+
+[project.optional-dependencies]
+data = [
+    "deltalake>=1.2.1",
+    "pyarrow>=21.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4.2",
+]
