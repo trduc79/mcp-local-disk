@@ -15,7 +15,7 @@ Done items are listed at the end, with where each now lives.
 ### Validation on real infrastructure
 - [ ] **Run the whole flow on the real DEV/PROD pair** (M). The tests use stand-ins for `az`, `pwsh` and pyodbc on Linux. Check:
   - `os.replace` atomicity and rename semantics over `\\tsclient` (RDP drive redirection)
-  - `az.cmd` argument quoting on Windows, using blob names with spaces, `(`, `)`, `,` and non-ASCII characters
+  - `az.cmd` argument quoting on Windows, using blob names with spaces, `(`, `)`, `,`, `|` (forced quoting in `_win_cmdline`, only unit-tested on Linux) and non-ASCII characters
   - `powershell.exe` versus `pwsh`, UTF-8 output, and ExecutionPolicy under the agent account
   - ODBC Driver 18 encryption and certificates against each SQL host (`TRUST_CERT`)
   - `st_ctime` as the creation time on NTFS; globs on UNC and drive paths; `TALKDISK_FILE_ROOTS` with `;`

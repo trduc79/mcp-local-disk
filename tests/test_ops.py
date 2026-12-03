@@ -110,9 +110,32 @@ def test_blob_show_missing_is_runtime_error(env):
 def test_blob_account_allowlist_and_names(env):
     assert run("blob.list", account="evilacct", container="raw")[0] == ops.EXIT_REJECTED
     assert run("blob.list", account="acct1", container="Bad_Name")[0] == ops.EXIT_REJECTED
-    for name in ['a&calc', 'a|b', 'x"y', "a\nb", "/abs"]:
+    for name in ['a&calc', 'a|b&c', 'x"y', "a\nb", "/abs", "a%PATH%", "a^b", "a>b", "a`b"]:
         assert run("blob.show", account="acct1", container="raw", name=name)[0] == ops.EXIT_REJECTED, name
     assert az_calls(env) == []  # nothing reached az
+
+
+PIPE_NAME = "dir/format=csv/partition_timestamp=2026-11-01T00:00:00/MSPAY USDT_UAB|2026-11.csv"
+
+
+def test_blob_name_with_pipe_is_allowed(env):
+    f = env.container / PIPE_NAME
+    f.parent.mkdir(parents=True)
+    f.write_text("h1,h2\n1,2\n3,4\n5,6\n7,8\n")
+    code, p = run("blob.show", account="acct1", container="raw", name=PIPE_NAME)
+    assert code == 0 and p["size"] == f.stat().st_size
+    code, p = run("blob.head", account="acct1", container="raw", name=PIPE_NAME, lines=3)
+    assert code == 0 and p["lines"] == ["h1,h2", "1,2", "3,4"]
+    code, p = run("blob.list", account="acct1", container="raw", prefix=PIPE_NAME.split("|")[0])
+    assert code == 0 and [b["name"] for b in p["items"]] == [PIPE_NAME]
+
+
+def test_windows_cmdline_always_quotes_pipe(env):
+    line = ops._win_cmdline(["C:\\az.cmd", "--name", "a|b.csv", "--n2", "x y|z", "--n3", "plain", "--p", "d\\|e\\"])
+    assert '"a|b.csv"' in line and '"x y|z"' in line and "plain" in line and '"plain"' not in line
+    assert line.count('"') == 6  # a|b.csv, "x y|z", and "d\\|e\\\\" are the only quoted arguments
+    assert line.endswith('"d\\|e\\\\"')  # trailing backslashes doubled so they cannot escape the quote
+    assert ops._win_cmdline(["az", "--name", "plain name"]) == 'az --name "plain name"'
 
 
 def test_blob_not_logged_in_is_config_error(env, monkeypatch):

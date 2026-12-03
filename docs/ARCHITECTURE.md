@@ -128,7 +128,7 @@ Unknown arguments are rejected.
 |---|---|---|
 | SQL | `sql.select` | §8 |
 | VM files | `file.list`, `file.exists`, `file.wait` | Only under `TALKDISK_FILE_ROOTS`; real paths are resolved, so `..` and symlinks can't escape; globs allowed; `wait` supports `min_size` and `stable_sec` (size and mtime unchanged) |
-| Blob | `blob.list`, `blob.show`, `blob.exists`, `blob.wait`, `blob.break_lease`, `blob.head`, `blob.read`, `blob.parquet` | Run through `az storage blob … --auth-mode login --only-show-errors`; only accounts in `TALKDISK_BLOB_ACCOUNTS`; account and container names validated against Azure's rules; blob names reject `& \| < > ^ % " \`` and control characters, because `az` on Windows is `az.cmd`, which goes through cmd.exe; reads use byte ranges; `blob.parquet` downloads up to `TALKDISK_MAX_DOWNLOAD_MB` and reads with pyarrow |
+| Blob | `blob.list`, `blob.show`, `blob.exists`, `blob.wait`, `blob.break_lease`, `blob.head`, `blob.read`, `blob.parquet` | Run through `az storage blob … --auth-mode login --only-show-errors`; only accounts in `TALKDISK_BLOB_ACCOUNTS`; account and container names validated against Azure's rules; blob names and prefixes reject `& < > ^ % " \`` and control characters, because `az` on Windows is `az.cmd`, which goes through cmd.exe. `\|` is allowed in blob names (real exports use it) only because on Windows `_az()` always double-quotes any argument containing one; reads use byte ranges; `blob.parquet` downloads up to `TALKDISK_MAX_DOWNLOAD_MB` and reads with pyarrow |
 | Delta | `delta.info`, `delta.head` | `info` reads `_delta_log/*.json` (version, schema, partitions, configuration, history), falling back to the latest checkpoint when pyarrow is available; `head` uses `deltalake` with `use_azure_cli` credentials |
 | Script | `powershell.run` | The only free-form operation; approval-gated (§7) |
 
@@ -258,7 +258,7 @@ Catalog jobs can't run custom code, so today this channel is used from a **PROD 
 | AI or DEV runs arbitrary code on PROD | Fixed catalog; free-form kinds removed; only `powershell.run` remains, and it is approval-gated | `--approval off` disables the gate |
 | Data modification through SQL | SELECT-only validator, read-only intent, rollback, `db_datareader` login | The validator is defence in depth; **the login's permissions are the boundary** |
 | Path traversal on the VM | Allowlisted roots; resolved real paths; no `..` in globs | — |
-| Command injection through `az.cmd` | Strict name validation; argument lists, never a shell | Not yet tested on real Windows (TODO) |
+| Command injection through `az.cmd` | Strict name validation; argument lists, never a shell; `\|` allowed in blob names only with forced quoting for cmd.exe | Not yet tested on real Windows (TODO) |
 | Self-approval or script swap | Prod-local decisions; local copy executed; hash binding | — |
 | Forged job files on the share | Re-validation on PROD; allowlists | Any process on DEV can still *request* catalog operations. **HMAC signing is a P0 TODO** |
 | Secrets leaking to DEV | Credentials only in PROD's `.env`; never in job files; connection string never echoed | — |

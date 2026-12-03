@@ -137,13 +137,18 @@ def _clamp(lo, hi):
 _SAFE_TEXT = re.compile(r'^[^\x00-\x1f&|<>^%"`]*$')  # also blocks cmd.exe metacharacters (az is az.cmd)
 
 
-def _safe_text(maxlen):
+# Blob names may also contain "|" (real exports use it, e.g. "MSPAY USDT_UAB|2026-11.csv"). That is only
+# safe because _az() double-quotes such arguments for cmd.exe; every other metacharacter stays blocked.
+_SAFE_BLOB_TEXT = re.compile(r'^[^\x00-\x1f&<>^%"`]*$')
+
+
+def _safe_text(maxlen, allow_pipe=False):
     def check(v):
         if not isinstance(v, str):
             raise OpRejected("must be a string")
         if len(v) > maxlen:
             raise OpRejected("longer than %d characters" % maxlen)
-        if not _SAFE_TEXT.match(v):
+        if not (_SAFE_BLOB_TEXT if allow_pipe else _SAFE_TEXT).match(v):
             raise OpRejected("contains a character that is not allowed (& | < > ^ %% \" ` or control)")
         return v
     return check
@@ -167,14 +172,14 @@ def _container(v):
 
 
 def _blob_name(v):
-    v = _safe_text(1024)(v)
+    v = _safe_text(1024, allow_pipe=True)(v)
     if not v or v.startswith("/"):
         raise OpRejected("blob name must be non-empty and not start with '/'")
     return v
 
 
 def _prefix(v):
-    return _safe_text(1024)(v)
+    return _safe_text(1024, allow_pipe=True)(v)
 
 
 def _columns(v):
@@ -437,11 +442,25 @@ def op_file_wait(a):
 
 # ---------------------------------------------------------------- blob ops
 
+def _win_cmdline(cmd):
+    """Command line for cmd.exe (az is az.cmd). list2cmdline only quotes arguments with whitespace, but a
+    '|' outside double quotes is a pipe to cmd.exe, so any argument containing one is always quoted."""
+    parts = []
+    for a in cmd:
+        q = subprocess.list2cmdline([a])
+        if "|" in a and not q.startswith('"'):
+            q = '"%s"' % (a + "\\" * (len(a) - len(a.rstrip("\\"))))  # double trailing backslashes
+        parts.append(q)
+    return " ".join(parts)
+
+
 def _az(args, expect_json=True, timeout=300):
     exe = shutil.which("az")
     if not exe:
         raise OpConfigError("Azure CLI (az) not found on PATH")
     cmd = [exe] + args + ["--auth-mode", "login", "--only-show-errors"] + (["-o", "json"] if expect_json else [])
+    if os.name == "nt":
+        cmd = _win_cmdline(cmd)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=timeout, stdin=subprocess.DEVNULL)
