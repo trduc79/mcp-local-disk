@@ -27,8 +27,8 @@ Manual use on prod:
     python src/talkdisk_ops.py --list-ops
 
 Guard rails, configured in the prod .env (same file as the SQL credentials):
-    TALKDISK_FILE_ROOTS=D:\\landing;E:\\exports    file.* only inside these folders
-    TALKDISK_BLOB_ACCOUNTS=mystorageacct,other     blob.* / delta.* only these accounts
+    TALKDISK_FILE_ROOTS=D:\\landing;E:\\exports    file.* only inside these folders (* = any folder)
+    TALKDISK_BLOB_ACCOUNTS=mystorageacct,other     blob.* / delta.* only these accounts (* = any account)
     TALKDISK_BLOB_DEFAULT_ACCOUNT=mystorageacct    used when no url/account is given (optional; a single
                                                    entry in TALKDISK_BLOB_ACCOUNTS is the default otherwise)
 blob.* / delta.* accept `url` (https://<account>.blob.core.windows.net/<container>/<blob>) instead of
@@ -182,7 +182,7 @@ def _account(v):
     allowed = _env_list("TALKDISK_BLOB_ACCOUNTS", r"[,;\s]+")
     if not allowed:
         raise OpConfigError("no storage accounts allowed: set TALKDISK_BLOB_ACCOUNTS in the prod .env")
-    if v not in allowed:
+    if "*" not in allowed and v not in allowed:
         raise OpRejected("storage account %r is not in TALKDISK_BLOB_ACCOUNTS (%s)" % (v, ", ".join(allowed)))
     return v
 
@@ -240,6 +240,10 @@ def _local_path(v):
     base = os.path.dirname(head) if head != v else v
     real = os.path.normcase(os.path.realpath(base or "."))
     for r in roots:
+        if r == "*":  # wildcard: any folder on the VM (the '..'-in-glob check below still applies)
+            if ".." in re.split(r"[\\/]", v[len(head):]):
+                raise OpRejected("'..' is not allowed inside a wildcard pattern")
+            return v
         rr = os.path.normcase(os.path.realpath(r))
         if real == rr or real.startswith(rr.rstrip("\\/") + os.sep):
             if ".." in re.split(r"[\\/]", v[len(head):]):
@@ -389,7 +393,7 @@ def _resolve_blob_target(op, out, prod_config):
     if out.get("account") is None:
         default = (os.environ.get("TALKDISK_BLOB_DEFAULT_ACCOUNT") or "").strip()
         allowed = _env_list("TALKDISK_BLOB_ACCOUNTS", r"[,;\s]+")
-        if not default and len(allowed) == 1:
+        if not default and len(allowed) == 1 and allowed[0] != "*":
             default = allowed[0]
         if not default:
             raise OpRejected("%s: no storage account: pass url or account, or set TALKDISK_BLOB_DEFAULT_ACCOUNT "

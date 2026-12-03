@@ -20,7 +20,7 @@ Both see one folder: **DEV `C:\talkdisk`**, which WSL sees as `/mnt/c/talkdisk` 
 **PROD with no GitHub or PyPI: use the offline bundle.** On DEV (needs `uv` and internet there only):
 
 ```bash
-python3 src/dev_client.py bundle --python 3.12 --platform win_amd64     # -> <share>/bundles/talkdisk-bundle-<version>-cp312-win_amd64.zip
+uv run python src/dev_client.py bundle --python 3.12 --platform win_amd64     # -> <share>/bundles/talkdisk-bundle-<version>-cp312-win_amd64.zip
 ```
 
 `--python` must be PROD's Python minor version (`python --version` on PROD), because pyarrow and pyodbc wheels are built per version. The bundle (about 90 MB) holds the code, every wheel the prod extras need, and an `install.cmd`. On PROD: extract it from `\\tsclient\Z\talkdisk\bundles`, compare `Get-FileHash <zip> -Algorithm SHA256` with the hash DEV printed, run `install.cmd` (creates `.venv`, installs only from `wheels\`, no network), copy `.env.example` to `.env` and fill it in, then run `start_prod_agent.cmd`. The steps below are the manual alternative; skip them if you used the bundle. `agent.update` later ships code only: a change to `pyproject.toml` or `uv.lock` still needs `uv sync` to reach PyPI or a mirror, otherwise build and install a new bundle.
@@ -54,8 +54,8 @@ python3 src/dev_client.py bundle --python 3.12 --platform win_amd64     # -> <sh
    ```
    Fill in:
    - **SQL credentials, per host:** `SQL_<HOSTKEY>_USER` and `SQL_<HOSTKEY>_PASSWORD`. Use a login with **db_datareader only**.
-   - **`TALKDISK_FILE_ROOTS`:** the folders that the file operations may look at, separated by `;`.
-   - **`TALKDISK_BLOB_ACCOUNTS`:** the storage accounts that the blob and delta operations may use.
+   - **`TALKDISK_FILE_ROOTS`:** the folders that the file operations may look at, separated by `;`, or `*` to allow every folder.
+   - **`TALKDISK_BLOB_ACCOUNTS`:** the storage accounts that the blob and delta operations may use, or `*` to allow every account.
 
 4. Log in to Azure. The blob operations use this identity (`--auth-mode login`); it needs a data-reader role on the storage account (Storage Blob Data Reader), plus lease rights if you use `blob.break_lease`.
 
@@ -66,10 +66,10 @@ python3 src/dev_client.py bundle --python 3.12 --platform win_amd64     # -> <sh
 5. Check the setup:
 
    ```bat
-   python src/talkdisk_ops.py --list-ops
-   python src/talkdisk_sql.py --list-hosts
-   python src/talkdisk_sql.py --host <host> --format table "SELECT TOP 1 name FROM sys.tables"
-   python src/talkdisk_ops.py --op file.list --args "{\"path\": \"D:\\\\landing\"}"
+   uv run python src/talkdisk_ops.py --list-ops
+   uv run python src/talkdisk_sql.py --list-hosts
+   uv run python src/talkdisk_sql.py --host <host> --format table "SELECT TOP 1 name FROM sys.tables"
+   uv run python src/talkdisk_ops.py --op file.list --args "{\"path\": \"D:\\\\landing\"}"
    ```
 
 ### 1.2 Start the agent
@@ -109,9 +109,9 @@ In manual mode, PowerShell jobs and schedules wait for approval. In a second ter
 
 ```bat
 cd C:\talkdisk-agent
-python src/prod_agent.py approvals                     :: list waiting requests with the full script
-python src/prod_agent.py approve 42                    :: review, then type "approve"
-python src/prod_agent.py reject 42 --reason "why"
+uv run python src/prod_agent.py approvals                     :: list waiting requests with the full script
+uv run python src/prod_agent.py approve 42                    :: review, then type "approve"
+uv run python src/prod_agent.py reject 42 --reason "why"
 ```
 
 Approvals live in `%USERPROFILE%\.talkdisk\approvals`, on PROD's disk only.
@@ -128,7 +128,7 @@ One-time setup (by hand, because the running agent does not have this yet):
 Each update after that, on DEV:
 
 ```bash
-python3 src/dev_client.py update          # or the MCP tool prod_update
+uv run python src/dev_client.py update          # or the MCP tool prod_update
 ```
 
 What PROD checks, and refuses on any failure: the HMAC signature of the manifest (constant-time), the SHA-256 of every file, that every file is on the fixed allowlist (`talkdisk_update.PACKAGE_FILES`: the code in `src/`, plus `pyproject.toml`/`uv.lock` at the top), that the Python files compile, and that the package is not older than the installed one (`--force` overrides). On a failure nothing on PROD changes. If `uv sync` fails, the code is left untouched and `pyproject.toml`/`uv.lock` are put back. The job result is written before the restart; check `prod_status` for the new `agent_version`.
@@ -138,7 +138,7 @@ Not in the package: `.env`, credentials, `start_prod_agent.cmd` (cmd.exe reads a
 ### 1.4 Cleanup (hourly)
 
 ```bat
-schtasks /create /tn talkdisk-cleanup /sc hourly /it /tr "python C:\talkdisk-agent\src\cleanup.py --root \\tsclient\Z\talkdisk"
+schtasks /create /tn talkdisk-cleanup /sc hourly /it /tr "uv run --directory C:\talkdisk-agent python src\cleanup.py --root \\tsclient\Z\talkdisk"
 ```
 
 This deletes job files and schedule run results older than 24h. Add `--dry-run` to preview what it would delete.
@@ -152,8 +152,8 @@ cd /home/t/clone/mcp-talking-disk
 uv sync                      # optional: creates .venv; dev side needs only the standard library
 export TALKDISK_ROOT=/mnt/c/talkdisk
 mkdir -p /mnt/c/talkdisk
-python3 src/dev_client.py status   # agent_alive should be true once PROD is running
-python3 src/dev_client.py run file.exists 'path=D:\landing'
+uv run python src/dev_client.py status   # agent_alive should be true once PROD is running
+uv run python src/dev_client.py run file.exists 'path=D:\landing'
 ```
 
 There is no separate dev server to start. **The MCP server is started by the AI tool** (Claude Code or Copilot) when a session opens. While it runs, it also:
@@ -164,7 +164,7 @@ There is no separate dev server to start. **The MCP server is started by the AI 
 When no AI session is open, but PROD scripts use the prod → dev channel, run the responder yourself:
 
 ```bash
-TALKDISK_ROOT=/mnt/c/talkdisk python3 src/dev_responder.py serve
+TALKDISK_ROOT=/mnt/c/talkdisk uv run python src/dev_responder.py serve
 ```
 
 To keep the audit database complete when no AI session runs for days, sync from cron. Results on the share are deleted after 24h:
@@ -287,7 +287,7 @@ Ask the AI to:
 | `config_error: az is not logged in` | Azure token expired | `az login --use-device-code` on PROD |
 | `rejected: ... outside the allowed folders` | Path not under `TALKDISK_FILE_ROOTS` | Add the folder to the `.env` (deliberately), or use an allowed path |
 | `rejected: storage account ... not in TALKDISK_BLOB_ACCOUNTS` | Account not allowlisted | Add it to the `.env` |
-| `awaiting_approval` forever | Nobody approved on PROD | `python src/prod_agent.py approvals` on PROD |
+| `awaiting_approval` forever | Nobody approved on PROD | `uv run python src/prod_agent.py approvals` on PROD |
 | MCP tools missing in Claude | Server not approved, or session not restarted | `/mcp` → approve or reconnect |
 | MCP tools missing in Copilot | Server not started, or not in Agent mode | **MCP: List Servers** → Start; switch Chat to Agent |
 | `history` is missing timings | No sync before the 24h cleanup | Keep an AI session open, or add the DEV cron sync (section 2) |

@@ -19,9 +19,11 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -416,6 +418,36 @@ def make_server(role, root, port=None, bind="127.0.0.1", bind_all=False,
     return srv
 
 
+def bind_with_retry(role, root, port, tries=10, **kw):
+    """Bind the dashboard; when the port is taken, try the next one (up to `tries` ports)."""
+    first = DEFAULT_PORTS[role] if port is None else port
+    last = None
+    for p in range(first, first + tries):
+        try:
+            return make_server(role, root, p, **kw)
+        except OSError as exc:  # EADDRINUSE / EACCES
+            last = exc
+            print("talkdisk: port %d is not available (%s), trying %d" % (p, exc.strerror or exc, p + 1), flush=True)
+    raise SystemExit("no free port in %d-%d: %s" % (first, first + tries - 1, last))
+
+
+def open_browser(url):
+    """Open the default browser; from WSL fall back to the Windows side. Never fails the server."""
+    try:
+        if webbrowser.open(url):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    for cmd in (["wslview", url], ["explorer.exe", url], ["cmd.exe", "/c", "start", "", url]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except OSError:
+                continue
+    print("talkdisk: could not open a browser, open %s yourself" % url)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("role", choices=["dev", "prod"])
@@ -424,10 +456,14 @@ def main(argv=None):
     ap.add_argument("--bind-all", action="store_true", help="listen on every interface (NOT advised: no login)")
     ap.add_argument("--approval-dir", default=os.path.join("~", ".talkdisk", "approvals"),
                     help="prod: the agent's approval folder (read only, to show what waits)")
+    ap.add_argument("--open", action="store_true", help="open the dashboard in the browser once it listens")
     a = ap.parse_args(argv)
     root = tc.resolve_root(a.root)
-    srv = make_server(a.role, root, a.port, bind_all=a.bind_all, approval_dir=a.approval_dir)
-    print("talkdisk %s dashboard on http://127.0.0.1:%d  (read-only, root=%s)" % (a.role, srv.server_address[1], root))
+    srv = bind_with_retry(a.role, root, a.port, bind_all=a.bind_all, approval_dir=a.approval_dir)
+    url = "http://127.0.0.1:%d" % srv.server_address[1]
+    print("talkdisk %s dashboard on %s  (read-only, root=%s)" % (a.role, url, root), flush=True)
+    if a.open:
+        open_browser(url)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
