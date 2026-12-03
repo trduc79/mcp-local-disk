@@ -577,7 +577,7 @@ def _do_post(self):
     except ValueError:
         n = 0
     raw = self.rfile.read(min(n, 10_000))
-    allowed = {"dev": ("/api/update", "/api/stop_agent"), "prod": ("/api/approve", "/api/reject")}[s.role] \
+    allowed = {"dev": ("/api/update", "/api/stop_agent", "/api/schedule_pause"), "prod": ("/api/approve", "/api/reject")}[s.role] \
         if s.role in ("dev", "prod") else ()
     if url.path not in allowed:
         return self._json({"error": "not implemented"}, 501)
@@ -595,6 +595,19 @@ def _do_post(self):
                                                               url.path == "/api/approve",
                                                               str(body.get("reason") or "")[:500])))
         except ValueError as exc:
+            return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    if url.path == "/api/schedule_pause":
+        try:   # writes only the schedule's pause switch (control file), same as `dev_client schedule disable/enable`
+            import dev_client
+            sid = int(body.get("id"))
+            if body.get("paused"):
+                dev_client.schedule_disable(s.root, sid, reason="paused from dashboard")
+            else:
+                dev_client.schedule_enable(s.root, sid)
+            return self._json({"ok": True, "id": sid, "paused": bool(body.get("paused"))})
+        except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
         except OSError as exc:
             return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
@@ -755,7 +768,7 @@ async agents(){const d=await api("agents"),A=d.agents;let h="";
  return h+table(["Instance","State","Host","PID","Version","Started","Heartbeat","Running"].concat(ROLE==="dev"?[""]:[]),A.map(a=>`<tr><td><code>${esc(a.instance)}</code></td><td>${a.forced?pill("force stopped","bad"):a.stopping?pill("stopping","warn"):a.alive?pill("alive","ok"):pill("stale","bad")}</td><td>${esc(a.host)}</td><td>${a.pid}</td><td>${esc(a.agent_version)}</td><td>${ago(a.started_at)}</td><td>${Math.round(a.age_sec)}s ago</td><td>${a.running?"#"+a.running.id+" "+esc(a.running.op):""}</td>`+(ROLE==="dev"?`<td>${a.forced||(!a.alive&&!a.stopping)?"":`${a.alive&&!a.stopping?`<button onclick="stopAgent('${esc(a.instance)}',false)">Stop</button> `:""}<button onclick="stopAgent('${esc(a.instance)}',true)">Force stop</button>`}</td>`:"")+`</tr>`),"No agent has registered yet.")},
 async jobs(){const j=await api("jobs");return `<div class="tip">Newest ${j.length} jobs in the shared folder. Click a row for the log and error. Result data is never shown here.</div>`+
  table(["ID","Op","State","Status","Queue","By","Created","Run","Rows","Note"],j.map(x=>`<tr class="click" onclick="job(${x.id})"><td>${x.id}</td><td>${esc(x.op)}</td><td>${pill(x.stopping&&x.state!=="finished"?"stopping":x.state)}</td><td>${x.status?pill(x.status):""}</td><td>${esc(x.queue)}</td><td>${esc(x.by)}</td><td title="${esc(x.created_at)}">${ago(x.created_at)}</td><td>${dur(x.duration_sec)}</td><td>${x.rows==null?"":x.rows+(x.truncated?" (cut)":"")}</td><td>${esc(x.note)}</td></tr>`))},
-async schedules(){const s=await api("schedules");return table(["ID","Op","Cron","Status","Next run","Last run","Runs","Last runs","Note"],s.map(x=>`<tr><td>${x.id}</td><td>${esc(x.op)}</td><td><code>${esc(x.cron)}</code> ${esc(x.tz)}<div class="mut">until ${esc(x.until)}</div></td><td>${pill(x.paused?"paused":x.status)}${x.paused_reason?`<div class="mut">${esc(x.paused_reason)}</div>`:""}${x.last_error?`<div class="bad">${esc(JSON.stringify(x.last_error))}</div>`:""}</td><td>${x.next_run?esc(x.next_run):""}</td><td>${ago(x.last_run_at)} ${x.last_status?pill(x.last_status):""}</td><td>${x.run_count==null?"":x.run_count}</td><td>${x.runs.map(r=>pill(r.status)).join(" ")}</td><td>${esc(x.note)}</td></tr>`),"No schedules.")},
+async schedules(){const s=await api("schedules");return table(["ID","Op","Cron","Status","Next run","Last run","Runs","Last runs","Note"].concat(ROLE==="dev"?[""]:[]),s.map(x=>`<tr><td>${x.id}</td><td>${esc(x.op)}</td><td><code>${esc(x.cron)}</code> ${esc(x.tz)}<div class="mut">until ${esc(x.until)}</div></td><td>${pill(x.paused?"paused":x.status)}${x.paused_reason?`<div class="mut">${esc(x.paused_reason)}</div>`:""}${x.last_error?`<div class="bad">${esc(JSON.stringify(x.last_error))}</div>`:""}</td><td>${x.next_run?esc(x.next_run):""}</td><td>${ago(x.last_run_at)} ${x.last_status?pill(x.last_status):""}</td><td>${x.run_count==null?"":x.run_count}</td><td>${x.runs.map(r=>pill(r.status)).join(" ")}</td><td>${esc(x.note)}</td>${ROLE==="dev"?`<td><button onclick="pauseSched(${x.id},${!x.paused})">${x.paused?"Enable":"Pause"}</button></td>`:""}</tr>`),"No schedules.")},
 async stats(){const s=await api("stats");const ops=Object.entries(s.operations);
  const mx=Math.max(1,...ops.map(([,o])=>o.run_sec.p95||0));
  return `<h2>Operations (all recorded jobs)</h2>`+table(["Op","Count","Success","Queue p50","Approval p50","Run p50","Run p95","Rows p50","Max result","Cut"],ops.map(([k,o])=>`<tr><td>${esc(k)}</td><td>${o.count}</td><td class="${o.success_rate==null?"":o.success_rate<.9?"bad":"ok"}">${o.success_rate==null?"":(o.success_rate*100).toFixed(0)+"%"}</td><td>${dur(o.queue_wait_sec.p50)}</td><td>${dur(o.approval_wait_sec.p50)}</td><td>${dur(o.run_sec.p50)}</td><td><div class="bar"><i style="width:${((o.run_sec.p95||0)/mx*100).toFixed(0)}%"></i></div>${dur(o.run_sec.p95)}</td><td>${o.rows_p50==null?"":o.rows_p50}</td><td>${kb(o.result_bytes_max)}</td><td>${o.truncated||""}</td></tr>`),"No data yet (the MCP server syncs results into jobs.db).")+
@@ -777,18 +790,22 @@ async approvals(){const a=await api("approvals");let h=`<div class="tip">Review 
  if(!a.exists)h+=`<p class="mut">The approvals folder does not exist yet (nothing was ever gated).</p>`;
  h+=`<h2>Waiting (${a.pending.length})</h2>`+(a.pending.length?a.pending.map(r=>{const args=Object.assign({},r.args),sc=args.script;delete args.script;return `<div class="card" style="margin-bottom:10px"><b>${esc(r.key)}</b> ${pill(r.op,"warn")} <span class="mut">by ${esc(r.submitted_by)} · requested ${ago(r.requested_at)}</span>${r.kind==="schedule"?`<div>cron <code>${esc(r.cron)}</code> ${esc(r.tz)} until ${esc(r.until)}</div>`:""}${r.note?`<div>${esc(r.note)}</div>`:""}${Object.keys(args).length?`<pre>${esc(JSON.stringify(args,null,2))}</pre>`:""}${sc!=null?`<pre>${esc(sc)}</pre>`:""}<p><button onclick="decide('${esc(r.key)}',true)">Approve</button> <button onclick="decide('${esc(r.key)}',false)">Reject</button></p></div>`}).join(""):`<p class="mut">Nothing is waiting.</p>`);
  return h+`<h2>Recently decided</h2>`+table(["Key","Decision","By","At","Reason"],(a.decided||[]).map(d=>`<tr><td>${esc(d.key)}</td><td>${pill(d.approved?"approved":"rejected")}</td><td>${esc(d.by)}</td><td>${ago(d.at)}</td><td>${esc(d.reason)}</td></tr>`),"No decisions archived.")},
-async log(){const l=await api("agent_log");return `<div class="tip">Last lines of agent.log (audit log written by the agent).</div><pre style="max-height:70vh">${esc(l.lines.join("\n"))}</pre>`},
+async log(){const l=await api("agent_log");return `<div class="tip">Last lines of agent.log (audit log written by the agent).</div><pre id="agentlog" style="max-height:70vh">${esc(l.lines.join("\n"))}</pre>`},
 async config(){const c=await api("config");const yes=b=>pill(b?"set":"missing",b?"ok":"warn");
  return `<h2>Allowed operations (${c.ops.length})</h2><p>${c.ops.map(o=>pill(o,"")).join(" ")}</p><h2>Environment (names only, values are never shown)</h2>`+dl(Object.fromEntries(Object.entries(c.env_set).map(([k,v])=>[k,v?"set":"MISSING"])))+
  `<p class="tip">.env file next to src/: ${c.env_file?"found":"not found"}</p><h2>SQL hosts configured</h2><p>${c.sql_hosts&&c.sql_hosts.length?c.sql_hosts.map(h=>pill(h,"")).join(" "):'<span class="mut">none / unknown</span>'}</p><h2>Python packages</h2><p>${Object.entries(c.packages).map(([k,v])=>pill(k+(v?"":" missing"),v?"ok":"warn")).join(" ")}</p><h2>Command line tools on PATH</h2><p>${Object.entries(c.tools).map(([k,v])=>pill(k+(v?"":" missing"),v?"ok":"warn")).join(" ")}</p>`}
 };
 async function job(id){const d=$("#drawer");d.className="open";d.innerHTML="Loading...";
  try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+(ROLE==="prod"&&j.state==="awaiting_approval"?`<p><button onclick="decide('job-${j.id}',true)">Approve</button> <button onclick="decide('job-${j.id}',false)">Reject</button></p>`:"")+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
-  `<h2>Arguments</h2><pre>${esc(JSON.stringify(j.args,null,2))}</pre>`+(j.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(j.error,null,2))}</pre>`:"")+`<h2>Log</h2><pre>${esc((j.log||[]).join("\n")||"(empty)")}</pre>`}
+  `<h2>Arguments</h2><pre>${esc(JSON.stringify(j.args,null,2))}</pre>`+(j.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(j.error,null,2))}</pre>`:"")+`<h2>Log</h2><pre id="joblog">${esc((j.log||[]).join("\n")||"(empty)")}</pre>`;const jl=$("#joblog");if(jl)jl.scrollTop=jl.scrollHeight}
  catch(e){d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><p class="bad">${esc(e.message)}</p>`}}
 async function stopAgent(inst,now){
  if(!confirm("Stop prod agent "+inst+(now?" NOW (its running job is killed; a stale entry is marked force stopped)":" (it finishes its running job first)")+"?"))return;
  try{const r=await fetch("/api/stop_agent",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({instance:inst,now:now})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
+ catch(e){alert(e.message)}}
+async function pauseSched(id,paused){
+ try{const r=await fetch("/api/schedule_pause",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id,paused:paused})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
  catch(e){alert(e.message)}}
 async function decide(key,ok){
@@ -804,7 +821,7 @@ async function pushProd(){const f=$("#dforce").checked;
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
   m.innerHTML="queued as job "+j.job_id+" ("+esc(j.package)+")";job(j.job_id)}
  catch(e){m.innerHTML=`<span class="bad">${esc(e.message)}</span>`}b.disabled=false}
-async function render(){if(tab==="deploy"&&$("#dgo")&&$("#dgo").disabled)return;try{$("#main").innerHTML=await V[tab]();$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){if(e instanceof TypeError&&$("#main").children.length){$("#stamp").textContent="connection lost, retrying... (showing data from "+$("#stamp").textContent.replace("updated ","")+")"}else $("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
+async function render(){if(tab==="deploy"&&$("#dgo")&&$("#dgo").disabled)return;try{$("#main").innerHTML=await V[tab]();if(tab==="log"){const p=$("#agentlog");if(p)p.scrollTop=p.scrollHeight}$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){if(e instanceof TypeError&&$("#main").children.length){$("#stamp").textContent="connection lost, retrying... (showing data from "+$("#stamp").textContent.replace("updated ","")+")"}else $("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
 function nav(){$("#nav").innerHTML=TABS.map(t=>`<button class="${t[0]===tab?"on":""}" onclick="go('${t[0]}')">${t[1]}</button>`).join("")}
 function go(t){tab=t;location.hash=t;nav();render()}
 document.addEventListener('mousedown',e=>{const d=$('#drawer');if(d.classList.contains('open')&&!d.contains(e.target))d.className=''});document.addEventListener('keydown',e=>{if(e.key==='Escape')$('#drawer').className=''});
