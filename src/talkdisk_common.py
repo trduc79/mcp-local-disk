@@ -336,7 +336,27 @@ def write_json_atomic(path, data):
         json.dump(data, fh, ensure_ascii=False, indent=2)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    # On Windows os.replace fails with PermissionError (WinError 5) while a reader, antivirus or indexer holds the
+    # destination open for a moment: retry with a short backoff, and never leave the temp file behind.
+    attempts = 8
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05 * (attempt + 1))
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
 
 HEARTBEAT_DIR = "heartbeat"
