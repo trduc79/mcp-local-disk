@@ -1,12 +1,16 @@
-"""DEV side MCP server (stdio, stdlib only) exposing the prod bridge as tools.
+"""DEV side MCP server (stdio, stdlib only) for the prod bridge.
 
-Register with Claude Code:
-    claude mcp add talkdisk -e TALKDISK_ROOT=/mnt/c/talkdisk -- \
-        python3 /home/t/clone/mcp-talking-disk/mcp_server.py
+Registered for this folder in .mcp.json. Tools:
 
-Tools:
-  dev -> prod : prod_run, prod_submit, prod_result, prod_status
-  prod -> dev : dev_requests, dev_reply, dev_kv
+  prod_sql          read-only SELECT on a configured SQL Server host
+  prod_file         list / exists / wait on the prod VM disk
+  prod_blob         list / show / exists / wait / break_lease / head / read / parquet
+  prod_delta        info / head of a Delta table in blob storage
+  prod_powershell   run a script (waits for human approval on prod in manual mode)
+  prod_result       fetch a job result      prod_status   is the prod agent alive
+  prod_schedule_add / _list / _remove / _runs   cron schedules run by the prod agent
+  dev_requests / dev_reply / dev_kv            requests PROD sends back to DEV
+
 While running, a background thread answers prod's kv_* requests automatically.
 """
 
@@ -21,122 +25,197 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dev_client as dc  # noqa: E402
 import dev_responder as dr  # noqa: E402
 import talkdisk_common as tc  # noqa: E402
+import talkdisk_metrics  # noqa: E402
+import talkdisk_ops  # noqa: E402
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_WAIT = 240  # keep each tool call well under the harness's MCP call timeout
+META = ("wait", "note", "action")
 
-_JOB_PROPS = {
-    "kind": {"type": "string", "enum": ["python", "powershell", "cmd"],
-             "description": "python = Python code; powershell = PowerShell script; cmd = cmd.exe command line"},
-    "code": {"type": "string", "description": "Code / command to run on the PROD machine"},
-    "timeout": {"type": "integer", "description": "Max run seconds on prod (default 600)"},
-    "note": {"type": "string", "description": "Why this is being run (recorded in prod audit log)"},
-}
+_WAITP = {"type": "number", "description": "Max seconds this call blocks (default and max %d). "
+                                          "If not finished, returns the job id; use prod_result." % MAX_WAIT}
+_NOTE = {"type": "string", "description": "Why this is being run (recorded in the prod audit log)"}
+_ACCT = {"account": {"type": "string", "description": "Storage account (must be allowlisted on prod)"},
+         "container": {"type": "string"}}
+_WAITARGS = {"timeout_sec": {"type": "number", "description": "wait: give up after (default 300, max 3600)"},
+             "poll_sec": {"type": "number", "description": "wait: poll interval (default 10)"}}
+_DATA_NOTE = " Avoid pulling customer PII or financial details; results land on DEV and in your context."
+
+
+def _schema(props, required):
+    return {"type": "object", "properties": dict(props, note=_NOTE, wait=_WAITP), "required": required}
+
 
 TOOLS = [
-    {
-        "name": "prod_run",
-        "description": (
-            "Run code on the PRODUCTION machine (has az, databricks CLI, SQL Server ODBC driver, "
-            "network shares) and wait for stdout/stderr. Secrets are in prod env vars; read them "
-            "via os.environ, never put them in code. Avoid returning customer PII or financial data."
-        ),
-        "inputSchema": {"type": "object", "properties": dict(_JOB_PROPS, wait={
-            "type": "number", "description": "Max seconds to block waiting (default and max %d). If the job is still running, returns its id; then poll prod_result." % MAX_WAIT}),
-            "required": ["kind", "code"]},
-    },
-    {
-        "name": "prod_submit",
-        "description": "Queue code on PROD without waiting. Returns the job id for prod_result.",
-        "inputSchema": {"type": "object", "properties": _JOB_PROPS, "required": ["kind", "code"]},
-    },
-    {
-        "name": "prod_result",
-        "description": "Get the result of a job id (optionally wait up to `wait` seconds, max %d)." % MAX_WAIT,
-        "inputSchema": {"type": "object", "properties": {
-            "id": {"type": "integer"}, "wait": {"type": "number"}}, "required": ["id"]},
-    },
-    {
-        "name": "prod_status",
-        "description": "Check whether the PROD agent is alive and how many jobs are queued.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "dev_requests",
-        "description": (
-            "List questions that PROD jobs are waiting on (sent with ask_dev on prod). "
-            "Answer each with dev_reply. Optionally filter by job_id."
-        ),
-        "inputSchema": {"type": "object", "properties": {"job_id": {"type": "integer"}}},
-    },
-    {
-        "name": "dev_reply",
-        "description": (
-            "Answer a pending PROD question by request id. The waiting prod job receives `answer` "
-            "as text. Set decline=true to refuse (the prod job gets an error). Never send secrets."
-        ),
-        "inputSchema": {"type": "object", "properties": {
-            "id": {"type": "integer"}, "answer": {"type": "string"},
-            "decline": {"type": "boolean"}}, "required": ["id", "answer"]},
-    },
-    {
-        "name": "dev_kv",
-        "description": (
-            "Read/update the DEV-side key-value store that PROD jobs read and write with "
-            "kv_get/kv_set. op: get | set | delete | list. Values are JSON."
-        ),
-        "inputSchema": {"type": "object", "properties": {
-            "op": {"type": "string", "enum": ["get", "set", "delete", "list"]},
-            "key": {"type": "string"}, "value": {}, "prefix": {"type": "string"}},
-            "required": ["op"]},
-    },
+    {"name": "prod_sql",
+     "description": "Run ONE read-only SELECT (or WITH ... SELECT) on a SQL Server host configured in the "
+                    "prod .env. DML/DDL/EXEC are rejected. Use ? placeholders with params. Returns "
+                    "columns and rows as JSON." + _DATA_NOTE,
+     "inputSchema": _schema({
+         "host": {"type": "string"}, "query": {"type": "string"}, "database": {"type": "string"},
+         "params": {"type": "array", "items": {}}, "max_rows": {"type": "integer", "description": "default 1000"}},
+         ["host", "query"])},
+    {"name": "prod_file",
+     "description": "Files on the PROD VM disk (only inside folders allowlisted on prod). action: "
+                    "list (folder with size/timestamps; pattern, recursive), exists (path or glob), "
+                    "wait (poll until path/glob exists; min_size, stable_sec = size unchanged for N s).",
+     "inputSchema": _schema(dict({
+         "action": {"type": "string", "enum": ["list", "exists", "wait"]},
+         "path": {"type": "string", "description": "e.g. D:\\landing or D:\\landing\\*.csv"},
+         "pattern": {"type": "string", "description": "list: glob on names, default *"},
+         "recursive": {"type": "boolean"}, "include_dirs": {"type": "boolean"},
+         "max_items": {"type": "integer"}, "min_size": {"type": "integer"},
+         "stable_sec": {"type": "number"}}, **_WAITARGS), ["action", "path"])},
+    {"name": "prod_blob",
+     "description": "Azure Blob Storage via az CLI on prod. action: list (prefix; size, timestamps, tier, "
+                    "lease), show (one blob's properties, status, lease), exists, wait (until exists), "
+                    "break_lease (WRITE: breaks the blob lease), head (first N<=100 lines of a text blob), "
+                    "read (text blob up to max_bytes, default 1MB), parquet (schema, row count, first "
+                    "rows<=100, optional columns)." + _DATA_NOTE,
+     "inputSchema": _schema(dict(dict(_ACCT, **{
+         "action": {"type": "string", "enum": ["list", "show", "exists", "wait", "break_lease",
+                                               "head", "read", "parquet"]},
+         "name": {"type": "string", "description": "blob name (all actions except list)"},
+         "prefix": {"type": "string"}, "max_items": {"type": "integer"},
+         "lines": {"type": "integer"}, "max_bytes": {"type": "integer"},
+         "rows": {"type": "integer"}, "columns": {"type": "array", "items": {"type": "string"}},
+         "break_period": {"type": "integer", "description": "break_lease: seconds, default 0"}}),
+         **_WAITARGS), ["action", "account", "container"])},
+    {"name": "prod_delta",
+     "description": "Delta table stored in blob storage. action: info (version, schema, partition "
+                    "columns, recent history from the _delta_log), head (first rows<=100; optional "
+                    "columns, version)." + _DATA_NOTE,
+     "inputSchema": _schema(dict(_ACCT, **{
+         "action": {"type": "string", "enum": ["info", "head"]},
+         "path": {"type": "string", "description": "table folder inside the container"},
+         "history": {"type": "integer"}, "rows": {"type": "integer"},
+         "columns": {"type": "array", "items": {"type": "string"}}, "version": {"type": "integer"}}),
+         ["action", "account", "container", "path"])},
+    {"name": "prod_powershell",
+     "description": "Run a PowerShell script on prod. When the prod agent runs with --approval manual "
+                    "(default), a person on prod must review and approve it first; this returns "
+                    "state=awaiting_approval and the job id. Prefer the read-only tools when possible.",
+     "inputSchema": _schema({"script": {"type": "string"},
+                             "timeout_sec": {"type": "number", "description": "default 600"}}, ["script"])},
+    {"name": "prod_result",
+     "description": "Result of a job id (optionally wait up to `wait` seconds, max %d)." % MAX_WAIT,
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}, "wait": {"type": "number"}},
+                     "required": ["id"]}},
+    {"name": "prod_status", "description": "Is the PROD agent alive; queue and schedule counts.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "prod_history",
+     "description": "Audit trail from the local jobs DB: who ran what (exact args + sha256), when it was "
+                    "created, picked up, approved (by whom), started, finished; status, rows, durations. "
+                    "Give id for one job, or op/limit for recent ones.",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "integer"}, "op": {"type": "string"}, "limit": {"type": "integer"}}}},
+    {"name": "prod_stats",
+     "description": "Performance summary per operation: count, statuses, success rate, p50/p95 of queue "
+                    "wait, approval wait, run time and total time; plus schedule run stats.",
+     "inputSchema": {"type": "object", "properties": {
+         "since": {"type": "string", "description": "ISO date, e.g. 2026-12-01"}, "op": {"type": "string"}}}},
+    {"name": "prod_schedule_add",
+     "description": "Schedule a catalog operation on prod with a 5-field cron expression "
+                    "(minute hour day-of-month month day-of-week), e.g. '*/15 * * * *'. Runs until `days` "
+                    "(default 7; prod caps at 30). op is e.g. sql.select, file.wait, blob.show, "
+                    "powershell.run (needs one approval on prod). args are the op's arguments.",
+     "inputSchema": {"type": "object", "properties": {
+         "cron": {"type": "string"}, "op": {"type": "string", "enum": sorted(talkdisk_ops.OPS)},
+         "args": {"type": "object"}, "days": {"type": "number"},
+         "tz": {"type": "string", "enum": ["local", "utc"], "description": "default local (prod clock)"},
+         "note": _NOTE}, "required": ["cron", "op", "args"]}},
+    {"name": "prod_schedule_list", "description": "List schedules with status, next run, last result.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "prod_schedule_remove", "description": "Remove a schedule (prod stops running it).",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+    {"name": "prod_schedule_runs", "description": "Latest run results of a schedule.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}, "limit": {"type": "integer"}},
+                     "required": ["id"]}},
+    {"name": "dev_requests",
+     "description": "Questions PROD is waiting on (sent with talkdisk_prod.ask_dev). Answer with dev_reply.",
+     "inputSchema": {"type": "object", "properties": {"job_id": {"type": "integer"}}}},
+    {"name": "dev_reply",
+     "description": "Answer a pending PROD question by request id; decline=true refuses. Never send secrets.",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "integer"}, "answer": {"type": "string"}, "decline": {"type": "boolean"}},
+         "required": ["id", "answer"]}},
+    {"name": "dev_kv",
+     "description": "Read/update the DEV-side key-value store prod uses via kv_get/kv_set. op: get|set|delete|list.",
+     "inputSchema": {"type": "object", "properties": {
+         "op": {"type": "string", "enum": ["get", "set", "delete", "list"]},
+         "key": {"type": "string"}, "value": {}, "prefix": {"type": "string"}}, "required": ["op"]}},
 ]
+
+OP_FOR_TOOL = {"prod_sql": lambda a: "sql.select",
+               "prod_file": lambda a: "file." + str(a.get("action", "")),
+               "prod_blob": lambda a: "blob." + str(a.get("action", "")),
+               "prod_delta": lambda a: "delta." + str(a.get("action", "")),
+               "prod_powershell": lambda a: "powershell.run"}
+
+
+def _dump(obj):
+    return json.dumps(obj, indent=2, ensure_ascii=False)
 
 
 def _wait_for_job(root, job_id, wait):
-    """Wait for a job result, but return early if the job asks dev a question."""
+    """Wait for a result; return early if the job needs approval or asks dev a question."""
     deadline = time.time() + wait
     while True:
         res = dc.get_result(root, job_id, wait=0)
         if res is not None:
-            return _format(res)
+            return _dump(res), res.get("status") not in ("ok", "not_met")
+        if os.path.exists(os.path.join(root, "pending_approval", tc.job_name(job_id))):
+            return _dump({"id": job_id, "state": "awaiting_approval",
+                          "hint": "a person on prod must run `python prod_agent.py approve %d`; "
+                                  "then call prod_result(id=%d, wait=...)" % (job_id, job_id)}), False
         asks = dr.list_asks(root, job_id)
         if asks:
-            return json.dumps({
-                "id": job_id, "state": "waiting_for_dev",
-                "questions": asks,
-                "hint": "the prod job is blocked on these questions: answer with dev_reply, "
-                        "then call prod_result(id=%d, wait=...)" % job_id,
-            }, ensure_ascii=False, indent=2), False
+            return _dump({"id": job_id, "state": "waiting_for_dev", "questions": asks,
+                          "hint": "answer with dev_reply, then call prod_result(id=%d)" % job_id}), False
         if time.time() >= deadline:
-            return json.dumps({"id": job_id, "state": dc.job_state(root, job_id),
-                               "hint": "not finished yet; call prod_result later"}), False
+            return _dump({"id": job_id, "state": dc.job_state(root, job_id),
+                          "hint": "not finished yet; call prod_result later"}), False
         time.sleep(1.0)
-
-
-def _format(res):
-    meta = {k: v for k, v in res.items() if k not in ("stdout", "stderr")}
-    parts = ["meta: " + json.dumps(meta)]
-    if res.get("stdout"):
-        parts.append("--- stdout ---\n" + res["stdout"])
-    if res.get("stderr"):
-        parts.append("--- stderr ---\n" + res["stderr"])
-    return "\n".join(parts), res.get("status") != "ok"
 
 
 def call_tool(name, args):
     root = tc.resolve_root(None)
-    if name == "prod_status":
-        return json.dumps(dc.agent_status(root), indent=2), False
+    if name in OP_FOR_TOOL:
+        op = OP_FOR_TOOL[name](args)
+        if op not in talkdisk_ops.OPS:
+            raise ValueError("unknown action for %s: %r" % (name, args.get("action")))
+        op_args = {k: v for k, v in args.items() if k not in META and v is not None}
+        job_id = dc.submit(root, op, op_args, note=args.get("note") or "mcp:" + name)
+        return _wait_for_job(root, job_id, min(float(args.get("wait", MAX_WAIT)), MAX_WAIT))
     if name == "prod_result":
         return _wait_for_job(root, int(args["id"]), min(float(args.get("wait", 0)), MAX_WAIT))
+    if name == "prod_status":
+        return _dump(dc.agent_status(root)), False
+    if name == "prod_history":
+        talkdisk_metrics.sync(root)
+        return _dump(talkdisk_metrics.history(None, args.get("limit", 20), args.get("op"), args.get("id"))), False
+    if name == "prod_stats":
+        talkdisk_metrics.sync(root)
+        return _dump(talkdisk_metrics.stats(None, args.get("since"), args.get("op"))), False
+    if name == "prod_schedule_add":
+        sid = dc.schedule_add(root, args["cron"], args["op"], args.get("args") or {},
+                              args.get("days", 7), args.get("tz", "local"),
+                              note=args.get("note") or "mcp:schedule")
+        out = {"id": sid, "state": "registered; prod agent picks it up within seconds"}
+        if talkdisk_ops.needs_approval(args["op"]):
+            out["hint"] = "needs approval on prod: python prod_agent.py approve %d" % sid
+        return _dump(out), False
+    if name == "prod_schedule_list":
+        return _dump(dc.schedule_list(root)), False
+    if name == "prod_schedule_remove":
+        return _dump({"id": args["id"], "removed": dc.schedule_remove(root, int(args["id"]))}), False
+    if name == "prod_schedule_runs":
+        return _dump(dc.schedule_runs(root, int(args["id"]), int(args.get("limit", 5)))), False
     if name == "dev_requests":
         jid = args.get("job_id")
-        return json.dumps(dr.list_asks(root, int(jid) if jid is not None else None),
-                          ensure_ascii=False, indent=2), False
+        return _dump(dr.list_asks(root, int(jid) if jid is not None else None)), False
     if name == "dev_reply":
-        resp = dr.reply(root, int(args["id"]), args["answer"], bool(args.get("decline")), by="dev-ai")
-        return json.dumps(resp, ensure_ascii=False), False
+        return _dump(dr.reply(root, int(args["id"]), args["answer"], bool(args.get("decline")), by="dev-ai")), False
     if name == "dev_kv":
         op = args["op"]
         if op == "get":
@@ -147,14 +226,7 @@ def call_tool(name, args):
             r = dr.kv_delete(args["key"])
         else:
             r = dr.kv_list(args.get("prefix", ""))
-        return json.dumps(r, ensure_ascii=False, indent=2), False
-    if name in ("prod_run", "prod_submit"):
-        timeout = int(args.get("timeout", 600))
-        job_id = dc.submit(root, args["kind"], args["code"], timeout=timeout,
-                           note=args.get("note", "") or "mcp")
-        if name == "prod_submit":
-            return json.dumps({"id": job_id, "state": "queued"}), False
-        return _wait_for_job(root, job_id, min(float(args.get("wait", MAX_WAIT)), MAX_WAIT))
+        return _dump(r), False
     raise ValueError("unknown tool %s" % name)
 
 
@@ -163,7 +235,7 @@ def handle(msg):
     if method == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL_VERSION),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "talkdisk", "version": "0.2.0"}}
+                "serverInfo": {"name": "talkdisk", "version": "0.3.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -178,13 +250,21 @@ def handle(msg):
     raise LookupError(method)
 
 
+def _sync_forever(root, interval=10.0):
+    """Copy result timings into the jobs DB before the share's 1-day cleanup removes them."""
+    while True:
+        try:
+            talkdisk_metrics.sync(root)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(interval)
+
+
 def start_responder():
-    """Answer prod's kv requests in the background for as long as this server runs."""
     root = os.environ.get(tc.ROOT_ENV)
-    if not root:
-        return
-    threading.Thread(target=dr.serve_forever, args=(root,), daemon=True,
-                     name="talkdisk-responder").start()
+    if root:
+        threading.Thread(target=dr.serve_forever, args=(root,), daemon=True, name="talkdisk-responder").start()
+        threading.Thread(target=_sync_forever, args=(root,), daemon=True, name="talkdisk-metrics").start()
 
 
 def main():
@@ -198,12 +278,11 @@ def main():
         except json.JSONDecodeError:
             continue
         if "id" not in msg:
-            continue  # notification (e.g. notifications/initialized)
+            continue
         try:
             reply = {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}
         except LookupError:
-            reply = {"jsonrpc": "2.0", "id": msg["id"],
-                     "error": {"code": -32601, "message": "Method not found"}}
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "Method not found"}}
         sys.stdout.write(json.dumps(reply) + "\n")
         sys.stdout.flush()
 

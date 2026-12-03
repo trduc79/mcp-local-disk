@@ -3,7 +3,9 @@
     python cleanup.py --root \\\\tsclient\\Z\\talkdisk            # delete
     python cleanup.py --root /mnt/c/talkdisk --dry-run           # just list
 
-Only touches inbox/, running/, done/, outbox/ of both channels (root and to_dev/).
+Only touches inbox/, running/, done/, outbox/ of both channels (root and to_dev/),
+schedules/runs/ (run results), and schedules/state/ for schedules DEV has removed.
+Schedule definitions (schedules/<id>.json) are never deleted by age.
 Job IDs live in the DEV-local SQLite DB, so they keep increasing after cleanup.
 agent.log is rotated to agent.log.1 when it exceeds --max-log-mb.
 """
@@ -26,7 +28,9 @@ def main():
     root = tc.resolve_root(args.root)
     cutoff = time.time() - args.max_age_hours * 3600
     removed = 0
-    for d in [os.path.join(b, s) for b in tc.channel_dirs(root) for s in tc.SUBDIRS]:
+    dirs = [os.path.join(b, s) for b in tc.channel_dirs(root) for s in tc.SUBDIRS]
+    dirs.append(os.path.join(root, "pending_approval"))
+    for d in dirs:
         if not os.path.isdir(d):
             continue
         for name in os.listdir(d):
@@ -39,6 +43,36 @@ def main():
                     removed += 1
             except FileNotFoundError:
                 pass
+
+    sdir = tc.schedules_dir(root)
+    runs = os.path.join(sdir, "runs")
+    if os.path.isdir(runs):
+        for sub in os.listdir(runs):
+            d = os.path.join(runs, sub)
+            for name in (os.listdir(d) if os.path.isdir(d) else []):
+                path = os.path.join(d, name)
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        print(("would delete " if args.dry_run else "delete ") + path)
+                        if not args.dry_run:
+                            os.remove(path)
+                        removed += 1
+                except FileNotFoundError:
+                    pass
+            if not args.dry_run and os.path.isdir(d) and not os.listdir(d) \
+                    and not os.path.exists(os.path.join(sdir, sub + ".json")):
+                os.rmdir(d)
+    state = os.path.join(sdir, "state")
+    for name in (os.listdir(state) if os.path.isdir(state) else []):
+        path = os.path.join(state, name)
+        try:
+            if not os.path.exists(os.path.join(sdir, name)) and os.path.getmtime(path) < cutoff:
+                print(("would delete " if args.dry_run else "delete ") + path)
+                if not args.dry_run:
+                    os.remove(path)
+                removed += 1
+        except FileNotFoundError:
+            pass
 
     for log_path in (os.path.join(root, "agent.log"), os.path.join(tc.to_dev_dir(root), "dev.log")):
         if os.path.exists(log_path) and os.path.getsize(log_path) > args.max_log_mb * 1024 * 1024:

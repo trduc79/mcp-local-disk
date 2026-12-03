@@ -7,12 +7,18 @@ Folder layout under the shared root (both machines see the same folder):
       running/   <id>.json          job claimed by PROD (atomic rename from inbox)
       done/      <id>.json          job PROD has finished (marked as run)
       outbox/    <id>.json          result written by PROD, read by DEV
+      pending_approval/ <id>.json   job waiting for a person on PROD to approve
+                                    (display copy; PROD runs its own local copy)
       agent.heartbeat               PROD agent writes this every poll
       agent.log                     PROD agent audit log
       to_dev/                       reverse channel, PROD -> DEV requests
         inbox/ running/ done/ outbox/   same lifecycle, roles swapped
         dev.heartbeat               DEV responder writes this every poll
         dev.log                     DEV responder audit log
+      schedules/                    cron schedules (NOT cleaned by age)
+        <id>.json                   written/removed by DEV (source of truth)
+        state/<id>.json             written by PROD (active/expired/rejected, next run)
+        runs/<id>/<YYYYMMDDTHHMM>.json   result of each run (cleaned after 1 day)
 
 Each direction numbers its own messages from a SQLite DB on the *sender's*
 local disk (never on the share: SQLite locking is unreliable over SMB/RDP):
@@ -34,6 +40,7 @@ ROOT_ENV = "TALKDISK_ROOT"
 DB_ENV = "TALKDISK_DB"
 PROD_DB_ENV = "TALKDISK_PROD_DB"
 TO_DEV = "to_dev"
+SCHEDULES = "schedules"
 
 
 def utcnow_iso():
@@ -58,6 +65,10 @@ def to_dev_dir(root):
     return os.path.join(root, TO_DEV)
 
 
+def schedules_dir(root):
+    return os.path.join(root, SCHEDULES)
+
+
 def channel_dirs(root):
     """Both channel base folders: jobs to prod (root) and requests to dev."""
     return (root, to_dev_dir(root))
@@ -67,6 +78,9 @@ def ensure_layout(root):
     for base in channel_dirs(root):
         for sub in SUBDIRS:
             os.makedirs(os.path.join(base, sub), exist_ok=True)
+    os.makedirs(os.path.join(root, "pending_approval"), exist_ok=True)
+    for sub in ("state", "runs"):
+        os.makedirs(os.path.join(schedules_dir(root), sub), exist_ok=True)
 
 
 def job_name(job_id):
@@ -97,16 +111,63 @@ def resolve_db(db=None, env=DB_ENV, default="jobs.db"):
         db or os.environ.get(env) or os.path.join("~", ".talkdisk", default)))
 
 
-def _max_id_in_folder(channel_dir):
+def _max_id_in_folder(channel_dir, extra_dirs=()):
     last = 0
-    for sub in SUBDIRS:
-        d = os.path.join(channel_dir, sub)
+    for d in [os.path.join(channel_dir, sub) for sub in SUBDIRS] + list(extra_dirs):
         if os.path.isdir(d):
             for name in os.listdir(d):
                 n = id_from_name(name)
                 if n is not None and n > last:
                     last = n
     return last
+
+
+# Audit / performance columns on the DEV jobs table. Added automatically to
+# existing databases. `kind` holds the operation name (e.g. sql.select).
+# Times: created_at = DEV clock; picked_up/approval/started/finished = PROD clock;
+# result_seen_at = DEV clock. Durations are corrected by clock_skew_sec.
+JOB_COLUMNS = (
+    ("entry_type", "TEXT"),            # job | schedule
+    ("args_json", "TEXT"),             # exact arguments (no secrets by design)
+    ("args_sha256", "TEXT"),
+    ("dev_host", "TEXT"),
+    ("timeout_sec", "INTEGER"),
+    ("ttl_sec", "INTEGER"),
+    ("cron", "TEXT"),
+    ("picked_up_at", "TEXT"),
+    ("approval_requested_at", "TEXT"),
+    ("approval_decided_at", "TEXT"),
+    ("approval_decision", "TEXT"),     # approved | rejected | expired
+    ("approved_by", "TEXT"),
+    ("started_at", "TEXT"),
+    ("finished_at", "TEXT"),
+    ("result_seen_at", "TEXT"),
+    ("status", "TEXT"),
+    ("exit_code", "INTEGER"),
+    ("error", "TEXT"),
+    ("prod_host", "TEXT"),
+    ("agent_version", "TEXT"),
+    ("result_rows", "INTEGER"),        # rows / items / lines returned
+    ("result_truncated", "INTEGER"),
+    ("result_bytes", "INTEGER"),       # size of the result file
+    ("clock_skew_sec", "REAL"),        # PROD clock minus DEV clock (estimate)
+    ("queue_wait_sec", "REAL"),        # created -> picked up
+    ("approval_wait_sec", "REAL"),     # approval requested -> decided
+    ("run_sec", "REAL"),               # started -> finished
+    ("total_sec", "REAL"),             # created -> finished
+    ("end_to_end_sec", "REAL"),        # created -> result seen on DEV
+)
+
+
+def _migrate_jobs(con):
+    have = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+    for name, typ in JOB_COLUMNS:
+        if name not in have:
+            try:
+                con.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (name, typ))
+            except sqlite3.OperationalError as exc:  # another process added it first
+                if "duplicate column" not in str(exc):
+                    raise
 
 
 def _connect(db_path, table):
@@ -121,11 +182,13 @@ def _connect(db_path, table):
         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
         " kind TEXT, note TEXT, submitted_by TEXT, created_at TEXT)" % table
     )
+    if table == "jobs":
+        _migrate_jobs(con)
     return con
 
 
 def next_id(root, channel_dir, db_path, table, kind=None, note=None,
-            submitted_by=None, created_at=None):
+            submitted_by=None, created_at=None, extra_dirs=(), extra=None):
     """Allocate a new, strictly increasing ID for one channel.
 
     Safe for many concurrent senders (BEGIN IMMEDIATE serialises writers).
@@ -138,13 +201,15 @@ def next_id(root, channel_dir, db_path, table, kind=None, note=None,
     try:
         con.execute("BEGIN IMMEDIATE")
         seq = con.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()
-        floor = _max_id_in_folder(channel_dir)
+        floor = _max_id_in_folder(channel_dir, extra_dirs)
         if seq is None or seq[0] < floor:
             con.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
             con.execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", (table, floor))
+        cols = {"kind": kind, "note": note, "submitted_by": submitted_by, "created_at": created_at}
+        cols.update(extra or {})
         cur = con.execute(
-            "INSERT INTO %s(kind, note, submitted_by, created_at) VALUES (?,?,?,?)" % table,
-            (kind, note, submitted_by, created_at),
+            "INSERT INTO %s(%s) VALUES (%s)" % (table, ",".join(cols), ",".join("?" * len(cols))),
+            tuple(cols.values()),
         )
         con.execute("COMMIT")
         return cur.lastrowid
@@ -155,9 +220,13 @@ def next_id(root, channel_dir, db_path, table, kind=None, note=None,
         con.close()
 
 
-def next_job_id(root, db_path, kind=None, note=None, submitted_by=None, created_at=None):
-    """DEV -> PROD job ID (DEV-local DB)."""
-    return next_id(root, root, db_path, "jobs", kind, note, submitted_by, created_at)
+def next_job_id(root, db_path, kind=None, note=None, submitted_by=None, created_at=None, extra=None):
+    """DEV -> PROD job / schedule ID (DEV-local DB). Jobs and schedules share one sequence.
+
+    `extra` sets audit columns (see JOB_COLUMNS) in the same insert.
+    """
+    return next_id(root, root, db_path, "jobs", kind, note, submitted_by, created_at,
+                   extra_dirs=(schedules_dir(root),), extra=extra)
 
 
 def next_request_id(root, db_path, kind=None, note=None, submitted_by=None, created_at=None):

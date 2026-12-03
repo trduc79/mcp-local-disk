@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Stand-in for the Azure CLI `az storage blob ...` commands used by talkdisk_ops.
+
+Blobs are files under $FAKE_AZ_ROOT/<account>/<container>/<blob name>.
+Lease state lives in $FAKE_AZ_ROOT/.lease/<account>/<container>/<blob>.json.
+Every invocation is appended to $FAKE_AZ_ROOT/.calls.log.
+"""
+import datetime
+import json
+import os
+import sys
+
+ROOT = os.environ["FAKE_AZ_ROOT"]
+argv = sys.argv[1:]
+with open(os.path.join(ROOT, ".calls.log"), "a") as fh:
+    fh.write(json.dumps(argv) + "\n")
+
+
+def opt(name, default=None):
+    return argv[argv.index(name) + 1] if name in argv else default
+
+
+def die(msg, code=3):
+    sys.stderr.write("ERROR: " + msg + "\n")
+    sys.exit(code)
+
+
+if os.environ.get("FAKE_AZ_NOT_LOGGED_IN"):
+    die("Please run 'az login' to setup account.", 1)
+if "--auth-mode" not in argv or opt("--auth-mode") != "login":
+    die("test expects --auth-mode login", 2)
+
+acct, cont = opt("--account-name"), opt("--container-name")
+name = opt("--name") or opt("--blob-name")
+base = os.path.join(ROOT, acct or "", cont or "")
+lease_dir = os.path.join(ROOT, ".lease", acct or "", cont or "")
+
+
+def lease(n):
+    p = os.path.join(lease_dir, n + ".json")
+    if os.path.exists(p):
+        return json.load(open(p))
+    return {"status": "unlocked", "state": "available", "duration": None}
+
+
+def props(n):
+    p = os.path.join(base, n)
+    st = os.stat(p)
+    iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()
+    return {"name": n, "deleted": False, "properties": {
+        "contentLength": st.st_size, "lastModified": iso(st.st_mtime), "creationTime": iso(st.st_ctime),
+        "blobType": "BlockBlob", "blobTier": "Hot", "etag": "0x8D%X" % int(st.st_mtime),
+        "serverEncrypted": True, "contentSettings": {"contentType": "application/octet-stream"},
+        "copy": {"status": None}, "lease": lease(n)}}
+
+
+cmd = argv[:4] if argv[:3] == ["storage", "blob", "lease"] else argv[:3]
+if cmd == ["storage", "blob", "list"]:
+    prefix, n = opt("--prefix", ""), int(opt("--num-results", "5000"))
+    out = []
+    for dp, _, files in os.walk(base):
+        for f in files:
+            rel = os.path.relpath(os.path.join(dp, f), base).replace(os.sep, "/")
+            if rel.startswith(prefix):
+                out.append(props(rel))
+    out.sort(key=lambda b: b["name"])
+    print(json.dumps(out[:n]))
+elif cmd == ["storage", "blob", "show"]:
+    if not os.path.isfile(os.path.join(base, name)):
+        die("The specified blob does not exist. ErrorCode: BlobNotFound")
+    print(json.dumps(props(name)))
+elif cmd == ["storage", "blob", "exists"]:
+    print(json.dumps({"exists": os.path.isfile(os.path.join(base, name))}))
+elif cmd == ["storage", "blob", "download"]:
+    src = os.path.join(base, name)
+    if not os.path.isfile(src):
+        die("BlobNotFound")
+    data = open(src, "rb").read()
+    if "--start-range" in argv:
+        data = data[int(opt("--start-range")): int(opt("--end-range")) + 1]
+    open(opt("--file"), "wb").write(data)
+elif cmd == ["storage", "blob", "lease", "break"]:
+    os.makedirs(lease_dir, exist_ok=True)
+    p = os.path.join(lease_dir, name + ".json")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    json.dump({"status": "unlocked", "state": "broken", "duration": None}, open(p, "w"))
+else:
+    die("fake az: unsupported command %s" % argv, 2)

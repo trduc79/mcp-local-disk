@@ -114,6 +114,11 @@ def _is_expired(req):
 def _finish(root, name, src_sub, req, response):
     base = tc.to_dev_dir(root)
     tc.write_json_atomic(os.path.join(base, "outbox", name), response)
+    try:
+        import talkdisk_metrics
+        talkdisk_metrics.record_prod_request(req, response)
+    except Exception:  # noqa: BLE001 - metrics must never block answering prod
+        pass
     req["answered_at"] = response["answered_at"]
     req["result_status"] = response["status"]
     src = os.path.join(base, src_sub, name)
