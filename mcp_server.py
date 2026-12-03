@@ -37,8 +37,13 @@ META = ("wait", "note", "action")
 _WAITP = {"type": "number", "description": "Max seconds this call blocks (default and max %d). "
                                           "If not finished, returns the job id; use prod_result." % MAX_WAIT}
 _NOTE = {"type": "string", "description": "Why this is being run (recorded in the prod audit log)"}
-_ACCT = {"account": {"type": "string", "description": "Storage account (must be allowlisted on prod)"},
-         "container": {"type": "string"}}
+_URLDESC = ("https://<account>.blob.core.windows.net/<container>/<blob> (percent-escapes decoded; no SAS "
+            "token). Gives account, container and blob name/path/prefix in one go. The account must still be "
+            "allowlisted on prod.")
+_ACCT = {"account": {"type": "string", "description": "Storage account (must be allowlisted on prod). Optional "
+                                                     "with url; else defaults to prod's default account"},
+         "container": {"type": "string", "description": "Optional with url"},
+         "url": {"type": "string", "description": _URLDESC}}
 _WAITARGS = {"timeout_sec": {"type": "number", "description": "wait: give up after (default 300, max 3600)"},
              "poll_sec": {"type": "number", "description": "wait: poll interval (default 10)"}}
 _DATA_NOTE = " Avoid pulling customer PII or financial details; results land on DEV and in your context."
@@ -73,7 +78,8 @@ TOOLS = [
                     "lease), show (one blob's properties, status, lease), exists, wait (until exists), "
                     "break_lease (WRITE: breaks the blob lease), head (first N<=100 lines of a text blob), "
                     "read (text blob up to max_bytes, default 1MB), parquet (schema, row count, first "
-                    "rows<=100, optional columns)." + _DATA_NOTE,
+                    "rows<=100, optional columns). Pass `url` (a blob URL) instead of account/container/name, or "
+                    "account+container+name." + _DATA_NOTE,
      "inputSchema": _schema(dict(dict(_ACCT, **{
          "action": {"type": "string", "enum": ["list", "show", "exists", "wait", "break_lease",
                                                "head", "read", "parquet"]},
@@ -82,7 +88,7 @@ TOOLS = [
          "lines": {"type": "integer"}, "max_bytes": {"type": "integer"},
          "rows": {"type": "integer"}, "columns": {"type": "array", "items": {"type": "string"}},
          "break_period": {"type": "integer", "description": "break_lease: seconds, default 0"}}),
-         **_WAITARGS), ["action", "account", "container"])},
+         **_WAITARGS), ["action"])},
     {"name": "prod_delta",
      "description": "Delta table stored in blob storage. action: info (version, schema, partition "
                     "columns, recent history from the _delta_log), head (first rows<=100; optional "
@@ -92,7 +98,7 @@ TOOLS = [
          "path": {"type": "string", "description": "table folder inside the container"},
          "history": {"type": "integer"}, "rows": {"type": "integer"},
          "columns": {"type": "array", "items": {"type": "string"}}, "version": {"type": "integer"}}),
-         ["action", "account", "container", "path"])},
+         ["action"])},
     {"name": "prod_powershell",
      "description": "Run a PowerShell script on prod. When the prod agent runs with --approval manual "
                     "(default), a person on prod must review and approve it first; this returns "

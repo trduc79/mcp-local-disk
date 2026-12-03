@@ -89,3 +89,14 @@ def test_schedule_tools(env, server):
     assert "disabled" not in lst[0]
     err, r = server.tool("prod_schedule_remove", id=sid)
     assert r["removed"] is True
+
+
+def test_blob_via_mcp_url_and_fields(env, agent, server):
+    (env.container / "a.txt").write_text("hello\n")
+    agent()
+    err, r = server.tool("prod_blob", action="head", url="https://acct1.blob.core.windows.net/raw/a.txt", wait=30)
+    assert not err and r["data"]["lines"] == ["hello"]
+    err, r = server.tool("prod_blob", action="head", account="acct1", container="raw", name="a.txt", wait=30)
+    assert not err and r["data"]["lines"] == ["hello"]
+    err, r = server.tool("prod_blob", action="head", container="raw", name="a.txt", wait=30)  # default account
+    assert not err and r["data"]["lines"] == ["hello"]

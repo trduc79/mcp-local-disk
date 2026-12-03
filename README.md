@@ -140,7 +140,7 @@ Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.
 |---|---|
 | `prod_sql` | read-only SELECT |
 | `prod_file` | `list` / `exists` / `wait` on the prod VM |
-| `prod_blob` | `list` / `show` / `exists` / `wait` / `break_lease` / `head` / `read` / `parquet` |
+| `prod_blob` | `list` / `show` / `exists` / `wait` / `break_lease` / `head` / `read` / `parquet`. Give a blob `url` (`https://<account>.blob.core.windows.net/<container>/<blob>`) or `account` + `container` + `name`; with neither account nor url, prod's default account is used. The account must always be in `TALKDISK_BLOB_ACCOUNTS` |
 | `prod_delta` | `info` / `head` |
 | `prod_powershell` | script; returns `awaiting_approval` until a person on prod approves |
 | `prod_result`, `prod_status` | fetch a result; is the agent alive |

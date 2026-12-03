@@ -27,6 +27,10 @@ Manual use on prod:
 Guard rails, configured in the prod .env (same file as the SQL credentials):
     TALKDISK_FILE_ROOTS=D:\\landing;E:\\exports    file.* only inside these folders
     TALKDISK_BLOB_ACCOUNTS=mystorageacct,other     blob.* / delta.* only these accounts
+    TALKDISK_BLOB_DEFAULT_ACCOUNT=mystorageacct    used when no url/account is given (optional; a single
+                                                   entry in TALKDISK_BLOB_ACCOUNTS is the default otherwise)
+blob.* / delta.* accept `url` (https://<account>.blob.core.windows.net/<container>/<blob>) instead of
+account/container/name; the account from the URL must still be in TALKDISK_BLOB_ACCOUNTS.
     TALKDISK_MAX_DOWNLOAD_MB=200                   cap for parquet downloads (default 200)
 Blob access uses `az ... --auth-mode login` (the identity from `az login` on prod).
 
@@ -47,6 +51,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import time
 import uuid
 
@@ -235,7 +240,9 @@ def _script(v):
 
 
 _BOOL = (bool, False, None, None)
-_ACCT = {"account": (str, True, None, _account), "container": (str, True, None, _container)}
+# account/container are optional in the schema: they can come from `url`, and account falls back to the
+# prod default (see _resolve_blob_target). Missing ones are reported there with a clear message.
+_ACCT = {"account": (str, False, None, _account), "container": (str, False, None, _container)}
 _WAIT = {"timeout_sec": ((int, float), False, 300, _clamp(1, MAX_WAIT_SEC)),
          "poll_sec": ((int, float), False, 10, _clamp(1, 600))}
 
@@ -303,6 +310,60 @@ OPS = {
 }
 
 
+_BLOB_URL_HOST = re.compile(r"^([a-z0-9]{3,24})\.blob\.core\.windows\.net$")
+
+
+def _blob_name_key(op):
+    return "prefix" if op == "blob.list" else "path" if op.startswith("delta.") else "name"
+
+
+def _expand_blob_url(op, args):
+    """Fill account / container / name|path|prefix from args['url'] (and drop it).
+
+    Accepts https://<account>.blob.core.windows.net/<container>/<blob...>. Percent-escapes are decoded
+    ('%20' -> ' ', '%7C' -> '|'); the decoded values then go through the normal validation and, for the
+    account, the TALKDISK_BLOB_ACCOUNTS allowlist, so a URL can never reach an account prod doesn't allow.
+    URLs carrying a query string (SAS token) or fragment are rejected: secrets never travel in jobs."""
+    url = args.pop("url", None)
+    if url is None:
+        return args
+    if not isinstance(url, str):
+        raise OpRejected("%s: url must be a string" % op)
+    u = urllib.parse.urlsplit(url.strip())
+    m = _BLOB_URL_HOST.match((u.hostname or "").lower()) if u.scheme == "https" and not u.port else None
+    if not m:
+        raise OpRejected("%s: url must look like https://<account>.blob.core.windows.net/<container>/<blob>" % op)
+    if u.query or u.fragment or u.username or u.password:
+        raise OpRejected("%s: url must not contain a query string / SAS token, fragment or credentials" % op)
+    container, _, rest = u.path.lstrip("/").partition("/")
+    derived = {"account": m.group(1), "container": urllib.parse.unquote(container)}
+    if rest:
+        derived[_blob_name_key(op)] = urllib.parse.unquote(rest)
+    for key, value in derived.items():
+        if args.get(key) is not None and args[key] != value:
+            raise OpRejected("%s: %s=%r conflicts with the url (%r)" % (op, key, args[key], value))
+        args[key] = value
+    return args
+
+
+def _resolve_blob_target(op, out, prod_config):
+    """After validation: account falls back to TALKDISK_BLOB_DEFAULT_ACCOUNT, else the only entry of
+    TALKDISK_BLOB_ACCOUNTS. Only prod has those variables, so on DEV a missing account is left for prod."""
+    if "account" not in out or not prod_config:
+        return
+    if out.get("account") is None:
+        default = (os.environ.get("TALKDISK_BLOB_DEFAULT_ACCOUNT") or "").strip()
+        allowed = _env_list("TALKDISK_BLOB_ACCOUNTS", r"[,;\s]+")
+        if not default and len(allowed) == 1:
+            default = allowed[0]
+        if not default:
+            raise OpRejected("%s: no storage account: pass url or account, or set TALKDISK_BLOB_DEFAULT_ACCOUNT "
+                             "(or list exactly one account in TALKDISK_BLOB_ACCOUNTS) in the prod .env" % op)
+        out["account"] = _account(default)  # the default must pass the allowlist too
+    if out.get("container") is None:
+        raise OpRejected("%s: container is required (pass it, or use a url that includes it)" % op)
+
+
 def validate_job(op, args, prod_config=True):
     """Return normalised args for `op`, or raise OpRejected / OpConfigError.
 
@@ -314,6 +375,8 @@ def validate_job(op, args, prod_config=True):
     if spec is None:
         raise OpRejected("unknown operation %r (allowed: %s)" % (op, ", ".join(sorted(OPS))))
     args = dict(args or {})
+    if op.startswith(("blob.", "delta.")):
+        args = _expand_blob_url(op, args)
     unknown = set(args) - set(spec["args"])
     if unknown:
         raise OpRejected("%s: unknown argument(s) %s" % (op, ", ".join(sorted(unknown))))
@@ -335,6 +398,7 @@ def validate_job(op, args, prod_config=True):
             if prod_config:
                 raise
             out[name] = v  # allowlist lives on prod; prod re-checks
+    _resolve_blob_target(op, out, prod_config)
     return out
 
 

@@ -247,3 +247,81 @@ def test_powershell_runs_and_reports_failure(env):
     code, p = run("powershell.run", script="Write-Error x\nexit 7")
     assert code == ops.EXIT_RUNTIME and p["exit_code"] == 7
     assert ops.needs_approval("powershell.run") and not ops.needs_approval("blob.show")
+
+
+# ------------------------------------------------- url or account/container/name
+
+URL = ("https://acct1.blob.core.windows.net/raw/dir/format=csv/partition_timestamp=2026-11-01T00:00:00/"
+       "MSPAY%20USDT_UAB%7C2026-11.csv")
+
+
+def test_blob_url_gives_account_container_and_name(env):
+    f = env.container / PIPE_NAME
+    f.parent.mkdir(parents=True)
+    f.write_text("h1,h2\n1,2\n3,4\n5,6\n")
+    assert ops.validate_job("blob.head", {"url": URL, "lines": 3}) == {
+        "account": "acct1", "container": "raw", "name": PIPE_NAME, "lines": 3, "max_bytes": 262_144}
+    code, p = run("blob.head", url=URL, lines=3)
+    assert code == 0 and p["lines"] == ["h1,h2", "1,2", "3,4"]
+    code, p = run("blob.show", url=URL)
+    assert code == 0 and p["size"] == f.stat().st_size
+
+
+def test_blob_explicit_fields_and_mixed_forms(env):
+    (env.container / "a.txt").write_text("hello\n")
+    assert run("blob.head", account="acct1", container="raw", name="a.txt")[1]["lines"] == ["hello"]
+    # url for the location, explicit name only when consistent
+    code, p = run("blob.head", url="https://acct1.blob.core.windows.net/raw", name="a.txt")
+    assert code == 0 and p["lines"] == ["hello"]
+    # url + same explicit values is fine; a different value is a conflict
+    assert run("blob.exists", url="https://acct1.blob.core.windows.net/raw/a.txt", account="acct1", name="a.txt")[0] == 0
+    code, p = run("blob.exists", url="https://acct1.blob.core.windows.net/raw/a.txt", name="b.txt")
+    assert code == ops.EXIT_REJECTED and "conflicts" in p["message"]
+    # list: the url's blob part is the prefix; delta: it is the path
+    code, p = run("blob.list", url="https://acct1.blob.core.windows.net/raw/a.")
+    assert code == 0 and [b["name"] for b in p["items"]] == ["a.txt"]
+    assert ops.validate_job("delta.info", {"url": "https://acct1.blob.core.windows.net/raw/tbl/x"})["path"] == "tbl/x"
+
+
+def test_blob_url_cannot_bypass_guard_rails(env):
+    for bad in ("https://acct1.blob.core.windows.net/raw/a.txt?sv=2022&sig=SECRET",
+                "https://acct1.blob.core.windows.net/raw/a.txt#frag",
+                "http://acct1.blob.core.windows.net/raw/a.txt",
+                "https://acct1.blob.core.windows.net.evil.com/raw/a.txt",
+                "https://evil.example.com/raw/a.txt",
+                "https://user:pw@acct1.blob.core.windows.net/raw/a.txt",
+                "https://acct1.blob.core.windows.net/raw/a%26calc.txt",      # decodes to a forbidden char
+                "https://acct1.blob.core.windows.net/raw/a%0Ab.txt"):
+        assert run("blob.show", url=bad)[0] == ops.EXIT_REJECTED, bad
+    # an account that is not allowlisted on prod is still refused when it comes from a url
+    code, p = run("blob.show", url="https://otheracct.blob.core.windows.net/raw/a.txt")
+    assert code == ops.EXIT_REJECTED and "TALKDISK_BLOB_ACCOUNTS" in p["message"]
+    assert run("sql.select", host="h", query="select 1", url=URL)[0] == ops.EXIT_REJECTED  # url only for blob/delta
+    assert az_calls(env) == []
+
+
+def test_blob_default_account_fallback(env, monkeypatch):
+    (env.container / "a.txt").write_text("hello\n")
+    # exactly one allowlisted account: it is the default when neither url nor account is given
+    assert run("blob.head", container="raw", name="a.txt")[1]["lines"] == ["hello"]
+    # several allowlisted accounts and no default: say what is missing
+    monkeypatch.setenv("TALKDISK_BLOB_ACCOUNTS", "acct1,acct2")
+    code, p = run("blob.head", container="raw", name="a.txt")
+    assert code == ops.EXIT_REJECTED and "TALKDISK_BLOB_DEFAULT_ACCOUNT" in p["message"]
+    monkeypatch.setenv("TALKDISK_BLOB_DEFAULT_ACCOUNT", "acct1")
+    assert run("blob.head", container="raw", name="a.txt")[1]["lines"] == ["hello"]
+    monkeypatch.setenv("TALKDISK_BLOB_DEFAULT_ACCOUNT", "evilacct")                # default must be allowlisted
+    assert run("blob.head", container="raw", name="a.txt")[0] == ops.EXIT_REJECTED
+    monkeypatch.delenv("TALKDISK_BLOB_DEFAULT_ACCOUNT")
+    assert run("blob.head", account="acct2", container="raw", name="a.txt")[0] != ops.EXIT_REJECTED  # explicit still wins
+    code, p = run("blob.head", account="acct1", name="a.txt")
+    assert code == ops.EXIT_REJECTED and "container" in p["message"]
+
+
+def test_dev_validation_leaves_account_default_to_prod(env, monkeypatch):
+    monkeypatch.delenv("TALKDISK_BLOB_ACCOUNTS")
+    out = ops.validate_job("blob.head", {"container": "raw", "name": "a.txt"}, prod_config=False)
+    assert out["account"] is None and out["name"] == "a.txt"
+    out = ops.validate_job("blob.head", {"url": URL}, prod_config=False)
+    assert out["account"] == "acct1" and "url" not in out
+
