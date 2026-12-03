@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "talkdisk": {
+      "type": "stdio",
+      "command": "python3",
+      "args": ["/home/t/clone/mcp-talking-disk/mcp_server.py"],
+      "env": {
+        "TALKDISK_ROOT": "/mnt/c/talkdisk",
+        "TALKDISK_DB": "/home/t/.talkdisk/jobs.db"
+      }
+    }
+  }
+}
