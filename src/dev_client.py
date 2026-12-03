@@ -32,6 +32,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from dotenv import load_dotenv
 
 import talkdisk_common as tc
 import talkdisk_cron
@@ -41,6 +42,7 @@ import talkdisk_sql
 import talkdisk_bundle
 import talkdisk_update
 
+load_dotenv()
 
 def _validate_dev(op, args):
     """Same rules as prod, except allowlists that only exist in the prod .env."""

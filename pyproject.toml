@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "File-based bridge letting a dev AI harness run a fixed catalog of read-only operations on prod"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = []
+dependencies = [
+    "python-dotenv>=1.2.1",
+]
 
 [project.optional-dependencies]
 # sql.select (talkdisk_sql). Also needs the Microsoft "ODBC Driver 18 for SQL Server" installed on the machine.

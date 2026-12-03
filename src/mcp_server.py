@@ -25,6 +25,9 @@ import sys
 import threading
 import time
 
+from dotenv import load_dotenv
+
+load_dotenv()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dev_client as dc  # noqa: E402

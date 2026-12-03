@@ -45,6 +45,8 @@ import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from dotenv import load_dotenv
+
 import talkdisk_common as tc
 import talkdisk_cron
 import talkdisk_ops
@@ -70,6 +72,7 @@ MAX_OUTPUT_CHARS = 1_000_000
 DEFAULT_TIMEOUT = 600          # a running job is killed after this many seconds unless its own timeout says otherwise
 QUEUE_TIMEOUT = 6 * 3600      # a job still waiting in a queue after this long finishes as "timeout", never run
 
+load_dotenv()
 
 def log(root, msg):
     line = "%s %s\n" % (tc.utcnow_iso(), msg)
