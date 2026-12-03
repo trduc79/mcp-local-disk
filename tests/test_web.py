@@ -88,11 +88,26 @@ def test_approvals_listed_read_only(env, serve):
     base = serve("prod")
     a = json.loads(get(base + "/api/approvals")[1])
     assert a["pending"][0]["key"] == "job-7" and "approve 7" in a["pending"][0]["cli"]
-    # GET only: there is no endpoint that approves
-    req = urllib.request.Request(base + "/api/approve", method="POST")
-    with pytest.raises(urllib.error.HTTPError) as e:
-        urllib.request.urlopen(req)
-    assert e.value.code == 501 and ap.decision("job-7") is None
+    # the POST is guarded like every other write: no token, no decision
+    assert post(base + "/api/approve", {"key": "job-7"})[0] == 403 and ap.decision("job-7") is None
+    assert post(serve("dev") + "/api/approve", {"key": "job-7"})[0] == 501
+    tok = _token(base)
+    assert post(base + "/api/approve", {"key": "../x"}, {"X-Talkdisk-Token": tok})[0] == 400
+    code, body = post(base + "/api/approve", {"key": "job-7"}, {"X-Talkdisk-Token": tok})
+    d = ap.decision("job-7")
+    assert code == 200 and d["approved"] is True and d["hash"] == "h" and d["by"].endswith("(web)")
+    assert post(base + "/api/reject", {"key": "job-7"}, {"X-Talkdisk-Token": tok})[0] == 400   # already decided
+
+
+def test_reject_from_web(env, serve):
+    import prod_agent as pa
+    ap = pa.Approvals(env.approval_dir)
+    ap.request("job-8", {"key": "job-8", "id": 8, "op": "powershell.run", "args": {}, "hash": "h2",
+                         "submitted_by": "dev", "requested_at": tc.utcnow_iso()})
+    base = serve("prod")
+    assert post(base + "/api/reject", {"key": "job-8", "reason": "no"}, {"X-Talkdisk-Token": _token(base)})[0] == 200
+    d = ap.decision("job-8")
+    assert d["approved"] is False and d["reason"] == "no"
 
 
 def test_schedules_and_prod_requests(env, serve):
@@ -147,6 +162,7 @@ def test_deploy_post_is_guarded(env, serve, monkeypatch):
 def test_prod_has_no_deploy_endpoint(env, serve):
     base = serve("prod")
     assert post(base + "/api/update")[0] == 501
+    assert post(base + "/api/stop_agent")[0] == 501
     assert get(base + "/api/deploy")[0] == 404
     assert "pushProd" in get(serve("dev") + "/")[1]
 

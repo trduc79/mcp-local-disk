@@ -8,14 +8,16 @@ no CDN: it works on an offline PROD).
 Design rules:
   * READ-ONLY, with ONE exception: the DEV dashboard has a "Deploy" tab that queues a signed `agent.update`
     (same as scripts/update_prod.sh). Prod still verifies the signature, so the web port is not a way around a
-    gate. The POST needs the per-run page token, a same-origin Origin and an allowed Host. Approvals, stop, promote
-    and schedule changes stay in the CLI / MCP tools, and PROD's dashboard has no write endpoint at all.
+    gate. The POST needs the per-run page token, a same-origin Origin and an allowed Host. Stop-agent on DEV and
+    approve / reject on PROD (the "Approvals" tab, same decision file as the CLI) are the other writes; promote
+    and schedule changes stay in the CLI / MCP tools.
   * Binds to 127.0.0.1 only and rejects other Host headers (DNS rebinding). --bind-all exists but is not advised.
   * Result DATA is never served: only status, timings and sizes. Job text coming from the share (arguments,
     logs) is rendered as text, never as HTML.
 """
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -419,6 +421,23 @@ def prod_approvals(approval_dir):
     return {"dir": path, "pending": out, "exists": True, "decided": list(reversed(archived))}
 
 
+def decide_approval(approval_dir, key, approved, reason=""):
+    """Write the same decision file as `prod_agent.py approve|reject` (the agent binds it to the request hash)."""
+    path = os.path.abspath(os.path.expanduser(approval_dir))
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", key or ""):
+        raise ValueError("bad key")
+    req = _read_json(os.path.join(path, "%s.request.json" % key))
+    if req is None:
+        raise ValueError("no pending approval %s" % key)
+    dpath = os.path.join(path, "%s.decision.json" % key)
+    if os.path.exists(dpath):
+        raise ValueError("%s already decided" % key)
+    d = {"key": key, "approved": bool(approved), "reason": reason, "hash": req["hash"],
+         "by": "%s@%s (web)" % (getpass.getuser(), socket.gethostname()), "at": tc.utcnow_iso()}
+    tc.write_json_atomic(dpath, d)
+    return d
+
+
 def prod_config(root):
     import talkdisk_ops
     cfg = {"ops": sorted(talkdisk_ops.OPS)}
@@ -552,8 +571,10 @@ def _do_post(self):
     except ValueError:
         n = 0
     raw = self.rfile.read(min(n, 10_000))
-    if s.role != "dev" or url.path not in ("/api/update", "/api/stop_agent"):
-        return self._json({"error": "not implemented"}, 501)     # prod has no write endpoint at all
+    allowed = {"dev": ("/api/update", "/api/stop_agent"), "prod": ("/api/approve", "/api/reject")}[s.role] \
+        if s.role in ("dev", "prod") else ()
+    if url.path not in allowed:
+        return self._json({"error": "not implemented"}, 501)
     if not _post_allowed(self):
         return self._json({"error": "forbidden"}, 403)
     try:
@@ -562,6 +583,15 @@ def _do_post(self):
             raise ValueError
     except ValueError:
         return self._json({"error": "bad request"}, 400)
+    if url.path in ("/api/approve", "/api/reject"):
+        try:
+            return self._json(dict(ok=True, **decide_approval(s.approval_dir, str(body.get("key") or ""),
+                                                              url.path == "/api/approve",
+                                                              str(body.get("reason") or "")[:500])))
+        except ValueError as exc:
+            return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
     if url.path == "/api/stop_agent":
         try:   # writes agents/<instance>.stop.json only; the agent itself does the stopping
             tc.request_agent_stop(s.root, str(body.get("instance") or ""), "now" if body.get("now") else "graceful",
@@ -736,9 +766,9 @@ async deploy(){const d=await api("deploy"),a=d.agent;let h="";
   +`<p><input id="dnote" placeholder="note (optional)" size="40"> <label><input type="checkbox" id="dforce"> force (allow an older package)</label></p>`
   +`<p><button id="dgo" onclick="pushProd()" ${d.key_ok?"":"disabled"}>Push to prod</button> <span id="dmsg" class="mut"></span></p>`;
  return h},
-async approvals(){const a=await api("approvals");let h=`<div class="tip">Read-only. Approve or reject in a PROD terminal: <code>python src/prod_agent.py approvals</code>. Approvals folder: ${esc(a.dir)}</div>`;
+async approvals(){const a=await api("approvals");let h=`<div class="tip">Review the script, then Approve or Reject. The terminal also works: <code>python src/prod_agent.py approvals</code>. Approvals folder: ${esc(a.dir)}</div>`;
  if(!a.exists)h+=`<p class="mut">The approvals folder does not exist yet (nothing was ever gated).</p>`;
- h+=`<h2>Waiting (${a.pending.length})</h2>`+(a.pending.length?a.pending.map(r=>{const args=Object.assign({},r.args),sc=args.script;delete args.script;return `<div class="card" style="margin-bottom:10px"><b>${esc(r.key)}</b> ${pill(r.op,"warn")} <span class="mut">by ${esc(r.submitted_by)} · requested ${ago(r.requested_at)}</span>${r.kind==="schedule"?`<div>cron <code>${esc(r.cron)}</code> ${esc(r.tz)} until ${esc(r.until)}</div>`:""}${r.note?`<div>${esc(r.note)}</div>`:""}${Object.keys(args).length?`<pre>${esc(JSON.stringify(args,null,2))}</pre>`:""}${sc!=null?`<pre>${esc(sc)}</pre>`:""}<div class="tip">Review the full text in the terminal before approving: <code>${esc(r.cli)}</code></div></div>`}).join(""):`<p class="mut">Nothing is waiting.</p>`);
+ h+=`<h2>Waiting (${a.pending.length})</h2>`+(a.pending.length?a.pending.map(r=>{const args=Object.assign({},r.args),sc=args.script;delete args.script;return `<div class="card" style="margin-bottom:10px"><b>${esc(r.key)}</b> ${pill(r.op,"warn")} <span class="mut">by ${esc(r.submitted_by)} · requested ${ago(r.requested_at)}</span>${r.kind==="schedule"?`<div>cron <code>${esc(r.cron)}</code> ${esc(r.tz)} until ${esc(r.until)}</div>`:""}${r.note?`<div>${esc(r.note)}</div>`:""}${Object.keys(args).length?`<pre>${esc(JSON.stringify(args,null,2))}</pre>`:""}${sc!=null?`<pre>${esc(sc)}</pre>`:""}<p><button onclick="decide('${esc(r.key)}',true)">Approve</button> <button onclick="decide('${esc(r.key)}',false)">Reject</button></p></div>`}).join(""):`<p class="mut">Nothing is waiting.</p>`);
  return h+`<h2>Recently decided</h2>`+table(["Key","Decision","By","At","Reason"],(a.decided||[]).map(d=>`<tr><td>${esc(d.key)}</td><td>${pill(d.approved?"approved":"rejected")}</td><td>${esc(d.by)}</td><td>${ago(d.at)}</td><td>${esc(d.reason)}</td></tr>`),"No decisions archived.")},
 async log(){const l=await api("agent_log");return `<div class="tip">Last lines of agent.log (audit log written by the agent).</div><pre style="max-height:70vh">${esc(l.lines.join("\n"))}</pre>`},
 async config(){const c=await api("config");const yes=b=>pill(b?"set":"missing",b?"ok":"warn");
@@ -746,13 +776,19 @@ async config(){const c=await api("config");const yes=b=>pill(b?"set":"missing",b
  `<p class="tip">.env file next to src/: ${c.env_file?"found":"not found"}</p><h2>SQL hosts configured</h2><p>${c.sql_hosts&&c.sql_hosts.length?c.sql_hosts.map(h=>pill(h,"")).join(" "):'<span class="mut">none / unknown</span>'}</p><h2>Python packages</h2><p>${Object.entries(c.packages).map(([k,v])=>pill(k+(v?"":" missing"),v?"ok":"warn")).join(" ")}</p><h2>Command line tools on PATH</h2><p>${Object.entries(c.tools).map(([k,v])=>pill(k+(v?"":" missing"),v?"ok":"warn")).join(" ")}</p>`}
 };
 async function job(id){const d=$("#drawer");d.className="open";d.innerHTML="Loading...";
- try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
+ try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+(ROLE==="prod"&&j.state==="awaiting_approval"?`<p><button onclick="decide('job-${j.id}',true)">Approve</button> <button onclick="decide('job-${j.id}',false)">Reject</button></p>`:"")+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
   `<h2>Arguments</h2><pre>${esc(JSON.stringify(j.args,null,2))}</pre>`+(j.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(j.error,null,2))}</pre>`:"")+`<h2>Log</h2><pre>${esc((j.log||[]).join("\n")||"(empty)")}</pre>`}
  catch(e){d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><p class="bad">${esc(e.message)}</p>`}}
 async function stopAgent(inst,now){
  if(!confirm("Stop prod agent "+inst+(now?" NOW (its running job is killed)":" (it finishes its running job first)")+"?"))return;
  try{const r=await fetch("/api/stop_agent",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({instance:inst,now:now})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
+ catch(e){alert(e.message)}}
+async function decide(key,ok){
+ let reason="";if(!ok)reason=prompt("Reason for rejecting (optional)")??null;if(reason===null)return;
+ if(ok&&!confirm("Run "+key+" on PROD exactly as shown?"))return;
+ try{const r=await fetch(ok?"/api/approve":"/api/reject",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({key:key,reason:reason})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);$('#drawer').className='';render()}
  catch(e){alert(e.message)}}
 async function pushProd(){const f=$("#dforce").checked;
  if(!confirm("Deploy this machine's code to PROD"+(f?" (force)":"")+"? The prod agent will restart."))return;
