@@ -702,7 +702,7 @@ h2{font-size:14px;margin:18px 0 8px}.bar{height:8px;background:var(--chip);borde
 dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0}dt{color:var(--mut)}dd{margin:0;word-break:break-word}
 .tip{font-size:12px;color:var(--mut);margin-top:6px}input,select{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
 #drawer{position:fixed;top:0;right:0;width:min(640px,100%);height:100%;background:var(--card);border-left:1px solid var(--line);padding:18px;overflow:auto;transform:translateX(100%);transition:.15s;z-index:5}
-#drawer.open{transform:none;box-shadow:-8px 0 30px rgba(0,0,0,.2)}#drawer .x{float:right;cursor:pointer;background:none;border:0;color:var(--mut);font-size:20px}
+#drawer.open{transform:none;box-shadow:-8px 0 30px rgba(0,0,0,.2)}#drawer .x{float:right;position:sticky;top:0;z-index:2;cursor:pointer;background:var(--card);border:0;color:var(--mut);font-size:24px;line-height:1;padding:2px 8px}
 </style></head><body>
 <header><h1>talkdisk</h1><span class="role">__ROLE__</span><nav id="nav"></nav><span class="sp"></span>
 <span class="mut" id="stamp"></span><label class="mut"><input type="checkbox" id="auto" checked> auto-refresh</label></header>
@@ -800,6 +800,7 @@ async function pushProd(){const f=$("#dforce").checked;
 async function render(){if(tab==="deploy"&&$("#dgo")&&$("#dgo").disabled)return;try{$("#main").innerHTML=await V[tab]();$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){$("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
 function nav(){$("#nav").innerHTML=TABS.map(t=>`<button class="${t[0]===tab?"on":""}" onclick="go('${t[0]}')">${t[1]}</button>`).join("")}
 function go(t){tab=t;location.hash=t;nav();render()}
+document.addEventListener('mousedown',e=>{const d=$('#drawer');if(d.classList.contains('open')&&!d.contains(e.target))d.className=''});document.addEventListener('keydown',e=>{if(e.key==='Escape')$('#drawer').className=''});
 nav();render();setInterval(()=>{if($("#auto").checked&&!$("#drawer").classList.contains("open")&&tab!=="deploy")render()},5000);
 </script></body></html>
 """
