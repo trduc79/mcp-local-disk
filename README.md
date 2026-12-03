@@ -151,6 +151,7 @@ Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.
 | `prod_result`, `prod_status` | fetch a result (a task that is still running returns its live `log_tail`; a failed one returns `finish_code` and the last log lines); is the agent alive |
 | `prod_ping` | `pong` from the prod agent (what it runs, queue lengths), or its own status for a task `id`; answered even while a long job runs |
 | `prod_queue` | promote a waiting task to the **priority** queue or demote it to **normal** (priority first; a waiting normal task runs after every 5 priority tasks). Any `prod_*` call also takes `queue` |
+| `prod_retry` | run an earlier task again as a new task, optionally with extra/changed args, e.g. `id=41, set={"force": true}` after a rejected `prod_update` (CLI: `dev_client.py retry 41 --set force=true`). Needs the old job folder (kept 24 h) |
 | `prod_stop` | stop a task: kills a running one (whole process tree), cancels a waiting one. DEV writes `stop.json` so the queue never starts it; it ends as a finished task with status `cancelled` (exit code 130), logs kept |
 | `prod_schedule_add` / `_list` / `_disable` / `_enable` / `_remove` / `_runs` | cron schedules; `_disable` pauses for a `duration` (`30m`, `12h`, `3d`, `1d12h`), until a timestamp, or until `_enable` |
 | `prod_history`, `prod_stats` | audit trail and performance summary |

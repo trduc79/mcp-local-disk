@@ -182,3 +182,26 @@ def _ask(agent, fn):
         time.sleep(0.05)
     t.join(5)
     return out["r"]
+
+
+def test_retry_reuses_op_and_args_and_merges_overrides(env):
+    first = dc.submit(env.root, "file.exists", {"path": str(env.files)}, note="orig")
+    new_id, op, args = dc.retry_job(env.root, first)
+    assert new_id != first and op == "file.exists" and args == {"path": str(env.files)}
+    sent = tc.read_json(tc.id_file(tc.jobs_dir(env.root), new_id, tc.MAIN_FILE))
+    assert sent["note"] == "retry of %d" % first
+    # extra arg is merged and validated like a fresh submit; None drops one
+    _, _, args = dc.retry_job(env.root, first, {"path": str(env.files) + "/x"})
+    assert args == {"path": str(env.files) + "/x"}
+    with pytest.raises(Exception, match="unknown argument"):
+        dc.retry_job(env.root, first, {"nonsense_arg": 1})
+    with pytest.raises(ValueError, match="cannot retry"):
+        dc.retry_job(env.root, 99999)
+
+
+def test_update_jobs_always_priority(env):
+    jid = dc.submit(env.root, "agent.update", {"package": "talkdisk-1.zip"}, queue="normal")
+    assert tc.read_json(tc.id_file(tc.jobs_dir(env.root), jid, tc.MAIN_FILE))["queue"] == "priority"
+    new_id, _, args = dc.retry_job(env.root, jid, {"force": True}, queue="normal")
+    assert args["force"] is True
+    assert tc.read_json(tc.id_file(tc.jobs_dir(env.root), new_id, tc.MAIN_FILE))["queue"] == "priority"

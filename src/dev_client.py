@@ -53,7 +53,10 @@ QUEUES = ("priority", "normal")
 
 
 def submit(root, op, args=None, timeout=600, ttl=21600, note="", db=None, queue="normal"):
-    """Queue a job for prod. queue="priority" runs it ahead of the normal queue (see ask_prod / set_queue)."""
+    """Queue a job for prod. queue="priority" runs it ahead of the normal queue (see ask_prod / set_queue).
+    agent.update (also when retried) always goes to the priority queue."""
+    if op == "agent.update":
+        queue = "priority"
     if queue not in QUEUES:
         raise ValueError("queue must be one of %s" % ", ".join(QUEUES))
     args = _validate_dev(op, args or {})
@@ -80,6 +83,27 @@ def update_prod(root, src=None, force=False, note="", db=None):
     job_id = submit(root, "agent.update", {"package": pkg["name"], "sha256": pkg["sha256"], "force": bool(force)},
                     note=note or "update prod code to %s" % pkg["agent_version"], db=db)
     return job_id, pkg
+
+
+def retry_job(root, job_id, overrides=None, note="", queue=None, db=None):
+    """Queue a new job from the main.json of an earlier one (any status), optionally changing arguments:
+    `overrides` is merged over the original args (a None value drops that arg), then validated like any submit.
+    The original is untouched; returns (new_job_id, op, args). Needs the old job folder (cleanup.py removes them after 24h)."""
+    try:
+        old = tc.read_json(tc.id_file(tc.jobs_dir(root), job_id, tc.MAIN_FILE))
+    except (OSError, ValueError):
+        raise ValueError("job %d not found (or already cleaned up): cannot retry it" % job_id) from None
+    args = dict(old.get("args") or {})
+    for k, v in (overrides or {}).items():
+        if v is None:
+            args.pop(k, None)
+        else:
+            args[k] = v
+    new_id = submit(root, old["op"], args, timeout=old.get("timeout") or 600,
+                    ttl=old.get("ttl_sec") or 21600,
+                    note=note or "retry of %d%s" % (job_id, " with " + ", ".join(sorted(overrides)) if overrides else ""),
+                    db=db, queue=queue or old.get("queue") or "normal")
+    return new_id, old["op"], args
 
 
 def get_result(root, job_id, wait=0.0, poll=1.0, db=None):
@@ -527,6 +551,11 @@ def main():
     for qn, qh in (("promote", "move a waiting task to the priority queue"),
                    ("demote", "move a waiting task back to the normal queue")):
         p = sub.add_parser(qn, help=qh); p.add_argument("id", type=int); p.add_argument("--timeout", type=float, default=10.0)
+    p = sub.add_parser("retry", help="queue a job again from an earlier one, optionally changing args (e.g. --set force=true)")
+    p.add_argument("id", type=int)
+    p.add_argument("--set", dest="sets", action="append", default=[], metavar="KEY=VALUE",
+                   help="override/add an arg (value parsed as JSON, else text); KEY=null drops it; repeatable")
+    p.add_argument("--note", default=""); p.add_argument("--wait", type=float, default=300)
     p = sub.add_parser("stop", help="stop a running task (kill) or cancel a waiting one")
     p.add_argument("id", type=int); p.add_argument("--reason", default=""); p.add_argument("--timeout", type=float, default=15.0)
     sub.add_parser("agents", help="list the prod agents running on the shared folder (more than one = duplicates)")
@@ -585,6 +614,23 @@ def main():
             res = stop_agent(root, a.instance, a.now, a.wait)
             print(json.dumps(res, indent=2))
             return 0 if res.get("exited") else 1
+        if a.cmd == "retry":
+            ov = {}
+            for kv in a.sets:
+                k, sep, v = kv.partition("=")
+                if not sep or not k:
+                    raise ValueError("--set needs KEY=VALUE, got %r" % kv)
+                try:
+                    ov[k] = json.loads(v)
+                except ValueError:
+                    ov[k] = v
+            new_id, op, _ = retry_job(root, a.id, ov, a.note, db=a.db)
+            sys.stderr.write("[talkdisk] retry of %d (%s) submitted as id=%d\n" % (a.id, op, new_id))
+            res = get_result(root, new_id, wait=a.wait, db=a.db)
+            if res is None:
+                sys.stderr.write("[talkdisk] no result yet; check: src/dev_client.py result %d\n" % new_id)
+                return 2
+            return _print_result(res)
         if a.cmd == "stop":
             res = stop_task(root, a.id, a.reason, a.timeout)
             print(json.dumps(res, indent=2))

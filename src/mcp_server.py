@@ -11,6 +11,7 @@ Registered for this folder in .mcp.json. Tools:
   prod_result       fetch a job result      prod_status   is the prod agent alive
   prod_ping         pong from the prod agent, or its status for a task id
   prod_queue        promote / demote a waiting task between the priority and normal queue
+  prod_retry        run an earlier task again, optionally with changed/extra args (e.g. force=true)
   prod_stop         kill a running task / cancel a waiting one
   prod_schedule_add / _list / _disable / _enable / _remove / _runs   cron schedules run by the prod agent
   dev_requests / dev_reply / dev_kv            requests PROD sends back to DEV
@@ -125,7 +126,7 @@ TOOLS = [
                     "hashes, deploys to its current location, runs `uv sync` if pyproject.toml/uv.lock changed, and "
                     "restarts itself (requires the restart loop in start_prod_agent.cmd). The job result is written "
                     "before the restart; confirm afterwards with prod_ping / prod_status (new agent_version). "
-                    "Never part of a schedule. force=true allows a package older than the installed one.",
+                    "Always runs in the priority queue. Never part of a schedule. force=true allows a package older than the installed one.",
      "inputSchema": {"type": "object", "properties": {
          "force": {"type": "boolean"}, "note": _NOTE, "wait": _WAITP}}},
     {"name": "prod_result",
@@ -151,6 +152,14 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": "integer"}, "queue": {"type": "string", "enum": ["priority", "normal"]},
          "timeout_sec": {"type": "number"}}, "required": ["id", "queue"]}},
+    {"name": "prod_retry",
+     "description": "Retry an earlier task (any status) as a NEW task with the same op and args, optionally "
+                    "with extra or changed args merged over the original (null removes one). Example: retry a "
+                    "failed prod_update with set={\"force\": true}. Args are validated like a fresh call; the "
+                    "original stays in the history. Works while the old job's folder still exists (24 h).",
+     "inputSchema": _schema({
+         "id": {"type": "integer", "description": "the task to retry"},
+         "set": {"type": "object", "description": "args to add/override, e.g. {\"force\": true}"}}, ["id"])},
     {"name": "prod_stop",
      "description": "Stop a task on prod via the ping channel. Running: its whole process tree is killed and it "
                     "finishes with status cancelled (exit code 130); partial effects of what it already did "
@@ -291,6 +300,12 @@ def call_tool(name, args):
         job_id, pkg = dc.update_prod(root, force=bool(args.get("force")), note=args.get("note") or "mcp:prod_update")
         text, is_err = _wait_for_job(root, job_id, min(float(args.get("wait", MAX_WAIT)), MAX_WAIT))
         return json.dumps({"package": {k: pkg[k] for k in ("name", "sha256", "agent_version", "created_at")},
+                           "job": json.loads(text)}, indent=2, ensure_ascii=False), is_err
+    if name == "prod_retry":
+        new_id, op, new_args = dc.retry_job(root, int(args["id"]), args.get("set"), note=args.get("note") or "",
+                                            queue=args.get("queue"))
+        text, is_err = _wait_for_job(root, new_id, min(float(args.get("wait", MAX_WAIT)), MAX_WAIT))
+        return json.dumps({"retry_of": int(args["id"]), "new_id": new_id, "op": op, "args": new_args,
                            "job": json.loads(text)}, indent=2, ensure_ascii=False), is_err
     if name == "prod_result":
         return _wait_for_job(root, int(args["id"]), min(float(args.get("wait", 0)), MAX_WAIT),
