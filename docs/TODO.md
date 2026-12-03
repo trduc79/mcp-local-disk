@@ -26,7 +26,7 @@ Done items are listed at the end, with where each now lives.
 ### Security and compliance
 - [ ] **InfoSec review and sign-off** (S, process). Bring [ARCHITECTURE.md](ARCHITECTURE.md) §13. Record the approval reference.
 - [ ] **Signed jobs (HMAC-SHA256)** (S).
-  - **Today:** any process on DEV that can write `C:\talkdisk\inbox` can request catalog operations.
+  - **Today:** any process on DEV that can write `C:\talkdisk\jobs` can request catalog operations.
   - **Change:** keep a shared key on the local disk of both machines (never on the share). Sign `{id, op, args, created_at}`, and have PROD reject anything unsigned. Do the same for `schedules/` and `to_dev/`.
 - [ ] **Output redaction (DLP)** (M).
   - **Before writing a result:** mask card numbers (with a Luhn check), IBANs, emails, phone numbers and secret patterns (keys, tokens, connection strings).
@@ -57,10 +57,9 @@ Done items are listed at the end, with where each now lives.
   - **Changes:** report a distinct `share_unavailable` state; back off and retry; make `prod_status` say "PROD agent cannot see the share" when the heartbeat goes stale.
   - **Long term:** move to a proper SMB share or a storage-account queue, if networking policy allows.
 - [ ] **Parallel workers** (S). Add `--workers N`; claiming by rename already keeps each job single-run. Add per-operation concurrency limits (for example `sql.select=2`) so the bridge can't overload a database. Today one long `file.wait` blocks every other job.
-- [ ] **Cancel** (S). Add `cancel/<id>` marker files, `prod_cancel(id)` and `dev_client.py cancel`. The agent kills the operation's subprocess.
-- [ ] **Progress for long operations** (S): write `outbox/<id>.partial`, and have `prod_result` show the tail with `state: running`.
-- [ ] **Recovery for the DEV responder** (S): on start, report anything left in `to_dev/running/` as an error, the way the agent already does for jobs.
-- [ ] **Safer cleanup** (S): don't delete `running/` or `pending_approval/` entries the agent is still working on (check the heartbeat), and handle a vanished file cleanly.
+- [ ] **Recovery for the DEV responder** (S): on start, report anything left `running` in `to_dev/<id>/state.json` as an error, the way the agent already does for jobs.
+- [ ] **Safer cleanup** (S): don't delete the folder of a task the agent is still working on (`state.json` running / awaiting_approval, check the heartbeat), and handle a vanished folder cleanly.
+- [ ] **Validate the id-folder protocol on the real RDP share** (M): atomic `os.replace` of `main.json`/`finished`, appending to `log.log` from PROD while DEV reads it, `taskkill /T` on real `az.cmd` / `pwsh` trees, and `ping.json`/`pong.json` latency over `\\tsclient`.
 - [ ] **Metrics sync without an AI session** (S): ship the DEV cron or systemd timer from SETUP §2 as a script; warn in `stats` if results were cleaned before they were synced.
 - [ ] **Clock-skew warning** (S): `prod_status` reports `clock_skew_sec` and warns above 60 s.
 - [ ] **Agent health metrics** (S): poll-loop latency, queue depth over time and error counts, written to `agent.heartbeat` as JSON.

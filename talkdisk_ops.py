@@ -50,11 +50,11 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
-import urllib.parse
 import time
+import urllib.parse
 import uuid
 
+import talkdisk_common as tc
 import talkdisk_sql
 
 EXIT_OK, EXIT_NOT_MET, EXIT_REJECTED, EXIT_CONFIG, EXIT_RUNTIME = 0, 1, 3, 4, 5
@@ -64,6 +64,20 @@ MAX_ITEMS = 5000
 MAX_WAIT_SEC = 3600
 DEFAULT_READ_BYTES = 1_000_000
 MAX_READ_BYTES = 5_000_000
+
+
+def progress(msg):
+    """Append a line to the job's live log (jobs/<id>/log.log on the share) when run by the prod agent
+    (TALKDISK_LOG_FILE). Silent otherwise. Never raises: logging must not break an operation."""
+    path = os.environ.get("TALKDISK_LOG_FILE")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                                  str(msg).replace("\n", " | ")[:1000]))
+    except OSError:
+        pass
 
 
 class OpRejected(ValueError):
@@ -497,6 +511,8 @@ def op_file_wait(a):
                         "matches": metas[:MAX_LINES]}
         else:
             last_sig = stable_since = None
+        progress("file.wait: %s match(es) for %s, waited %ss of %ss" % (
+            len(metas), a["path"], round(time.time() - t0, 1), a["timeout_sec"]))
         if time.time() >= deadline:
             raise ConditionNotMet({"found": bool(metas), "stable": False if metas else None,
                                    "waited_sec": round(time.time() - t0, 1), "path": a["path"],
@@ -523,15 +539,21 @@ def _az(args, expect_json=True, timeout=300):
     if not exe:
         raise OpConfigError("Azure CLI (az) not found on PATH")
     cmd = [exe] + args + ["--auth-mode", "login", "--only-show-errors"] + (["-o", "json"] if expect_json else [])
+    what = "az " + " ".join(args[:3])
     if os.name == "nt":
         cmd = _win_cmdline(cmd)
+    progress("%s ..." % what)
+    t0 = time.time()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
+        progress("%s TIMED OUT after %ss" % (what, timeout))
         raise OpRuntimeError("az timed out after %ss" % timeout) from None
+    progress("%s exit=%s in %.1fs" % (what, proc.returncode, time.time() - t0))
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
+        progress("%s ERROR: %s" % (what, err[-600:]))
         if "az login" in err or "AADSTS" in err:
             raise OpConfigError("az is not logged in on prod (run `az login --use-device-code`): %s" % err[-500:])
         raise OpRuntimeError("az failed (exit %s): %s" % (proc.returncode, err[-1500:]))
@@ -599,6 +621,8 @@ def op_blob_wait(a):
     while True:
         if op_blob_exists(a)["exists"]:
             return dict(op_blob_show(a), found=True, waited_sec=round(time.time() - t0, 1))
+        progress("blob.wait: %s not there yet, waited %ss of %ss" % (
+            a["name"], round(time.time() - t0, 1), a["timeout_sec"]))
         if time.time() >= deadline:
             raise ConditionNotMet({"found": False, "name": a["name"], "waited_sec": round(time.time() - t0, 1)})
         time.sleep(min(a["poll_sec"], max(0.1, deadline - time.time())))
@@ -622,7 +646,7 @@ def _download(a, path, max_bytes=None):
 
 
 def _download_bytes(a, max_bytes):
-    with tempfile.TemporaryDirectory() as d:
+    with tc.tempdir() as d:
         p = os.path.join(d, "blob.bin")
         _download(a, p, max_bytes)
         with open(p, "rb") as fh:
@@ -680,7 +704,7 @@ def op_blob_parquet(a):
     meta = op_blob_show(a)
     if (meta["size"] or 0) > _max_download():
         raise OpRejected("blob is %s bytes, over TALKDISK_MAX_DOWNLOAD_MB" % meta["size"])
-    with tempfile.TemporaryDirectory() as d:
+    with tc.tempdir() as d:
         p = os.path.join(d, "data.parquet")
         _download(a, p)
         pf = pq.ParquetFile(p)
@@ -753,7 +777,7 @@ def op_delta_info(a):
     if metadata is None and checkpoints:
         try:
             import pyarrow.parquet as pq
-            with tempfile.TemporaryDirectory() as d:
+            with tc.tempdir() as d:
                 p = os.path.join(d, "cp.parquet")
                 _download(dict(a, name=sorted(checkpoints[max(checkpoints)])[0]), p)
                 tbl = pq.read_table(p, columns=["metaData", "protocol"]).to_pylist()
@@ -802,7 +826,7 @@ def op_powershell_run(a):
     exe = exe or shutil.which("pwsh")
     if not exe:
         raise OpConfigError("PowerShell not found on PATH")
-    with tempfile.TemporaryDirectory() as d:
+    with tc.tempdir() as d:
         path = os.path.join(d, "job.ps1")
         with open(path, "w", encoding="utf-8-sig") as fh:
             fh.write(a["script"])

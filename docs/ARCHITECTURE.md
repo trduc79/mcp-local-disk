@@ -21,19 +21,19 @@ DEV opens an RDP session to PROD and redirects its own `C:` drive. PROD therefor
 ┌──────────────────────┐                                                               ┌───────────────────────┐
 │ Claude Code / Copilot│  MCP (stdio)                                                  │ prod_agent.py         │
 │        │             │                                                               │  - polls every 2 s    │
-│  mcp_server.py ──────┼─ write ──► inbox/<id>.json ─────── claim (rename) ──────────► │  - validates (again)  │
-│  dev_client.py       │                                                  running/     │  - approval gate      │
-│  (validates first)   │ ◄─ read ── outbox/<id>.json ◄──── result ─────────────────────│  - runs talkdisk_ops  │
-│                      │            done/<id>.json  ◄───── marked as run               │    in a subprocess    │
-│  jobs.db (SQLite,    │            pending_approval/ ◄─── waiting for a person        │  - fires schedules    │
-│  local: IDs + audit) │  write ──► schedules/<id>.json ──► cron ──► schedules/runs/   │                       │
+│  mcp_server.py ──────┼─ write ──► jobs/<id>/main.json ──── claim (state.json) ─────► │  - validates (again)  │
+│  dev_client.py       │            jobs/<id>/stop.json  (stop: never start / kill)    │  - queues, approval   │
+│  (validates first)   │ ◄─ read ── jobs/<id>/log.log, result.json, error.json,        │  - runs talkdisk_ops  │
+│                      │            finished (exit code)  ◄───── written last          │    in a subprocess    │
+│  jobs.db (SQLite,    │  ping.json ──► ◄── pong.json  (ping, status, queue, stop)     │  - fires schedules    │
+│  local: IDs + audit) │  write ──► schedules/<id>/{main,schedule}.json ──► cron ──►   │                       │
 │                      │ ◄───────── to_dev/ (questions, kv requests) ◄──────────────── │ talkdisk_prod.py (CLI)│
 │  kv.db (local)       │                                                               │ .env (secrets, local) │
 └──────────────────────┘                                                               │ approvals/ (local)    │
                                                                                        └───────────────────────┘
 ```
 
-Every message is a JSON file. Each file is written as `*.tmp` and then renamed, so a reader never sees half a file. Job IDs are zero-padded and strictly increasing (`00000042.json`), so a request and its result share a name.
+Every message is a **folder named by its ID** (zero-padded, strictly increasing: `jobs/00000042/`). The request, the live log, the result and later additions all live in that folder, so the protocol can grow without new top-level folders. Each JSON file is written as `*.tmp` and then renamed, so a reader never sees half a file. `finished` is written last and its mere presence means "done"; its content is the exit code (0 succeeded, anything else did not).
 
 ## 3. Components
 
@@ -57,17 +57,19 @@ The core uses only the Python standard library and runs on Python 3.9 or later. 
 
 ```
 C:\talkdisk\                       (\\tsclient\Z\talkdisk on PROD)
-  inbox/            <id>.json      job from DEV, waiting
-  running/          <id>.json      claimed by PROD (atomic rename = lock)
-  pending_approval/ <id>.json      waiting for a person on PROD (display copy only)
-  done/             <id>.json      processed: the "has been run" marker
-  outbox/           <id>.json      result for DEV
-  schedules/        <id>.json      cron definitions (DEV writes or removes)
-    state/          <id>.json      status, next run, last result (PROD writes)
-    runs/<id>/      <YYYYMMDDTHHMM>.json   result of each run
-  to_dev/                          reverse channel, same lifecycle with roles swapped
-    inbox/ running/ done/ outbox/  dev.heartbeat  dev.log
-  agent.heartbeat                  PROD writes every poll (liveness, clock skew)
+  jobs/<id>/        main.json      IN   job from DEV
+                    stop.json      IN   DEV stops it (never started / killed)
+                    state.json     running | awaiting_approval (PROD; the claim)
+                    queue.json     priority | normal (PROD, after promote/demote)
+                    log.log        OUT  live progress
+                    result.json    OUT  result;  error.json  OUT  only if it failed
+                    finished       OUT  last; content = exit code (0 = ok)
+  schedules/<id>/   main.json schedule.json control.json state.json
+                    runs/<minute>/ log.log result.json error.json finished
+  ping.json pong.json              DEV <-> PROD single-writer request/answer files
+  to_dev/<id>/                     reverse channel (PROD asks DEV), same files, roles swapped
+  to_dev/dev.heartbeat, dev.log
+  agent.heartbeat                  PROD writes every second (liveness, clock skew, layout=2)
   agent.log                        PROD audit log
 ```
 
@@ -86,31 +88,36 @@ Local-only state, never on the share:
 1. **Submit (DEV).**
    - `validate_job(op, args, prod_config=False)` checks the operation's arguments. This is every rule except the allowlists that only exist in PROD's `.env`.
    - A new ID comes from `jobs.db`. Under `BEGIN IMMEDIATE`, `AUTOINCREMENT` never reuses an ID, and concurrent submitters are serialized. The row stores the audit columns.
-   - The job file is written to `inbox/`.
-2. **Claim (PROD).**
-   - The agent renames `inbox/X` → `running/X`; only one claimer can win the rename.
-   - It records `picked_up_at`.
+   - `jobs/<id>/main.json` is written (atomically). A folder without `main.json` is ignored.
+2. **Queue and claim (PROD).**
+   - Two queues: **priority** and **normal**, FIFO by id inside each (`main.json` `"queue"`, or `queue.json` after DEV promotes/demotes it).
+   - Priority runs first; a waiting normal task runs when the priority queue is empty, or after 5 priority tasks since the last normal one.
+   - The agent claims the job by writing `state.json` (`running`) under a lock shared with the ping thread, and records `picked_up_at`.
+   - A job that waits longer than its limit (`ttl_sec`, default 6h) finishes as `timeout` and never runs. A job with `stop.json` never starts: it finishes as `cancelled`.
 3. **Re-validate (PROD).** A job is `rejected` if any of these hold:
-   - the id doesn't match the filename,
-   - the job has expired (TTL, default 1h),
+   - the id doesn't match the folder name,
+   - the job waited longer than its queue limit,
    - the operation is not in the catalog,
    - the operation is not allowed by `--allow`,
    - its arguments fail validation with the PROD allowlists.
 4. **Approval gate (PROD).** If the operation is gated (see §7):
    - The full request is copied to the local approval store.
-   - The share copy moves to `pending_approval/`.
+   - `state.json` becomes `awaiting_approval` (the share copy of `main.json` is display only).
    - The job then waits for a decision or for the approval timeout.
-5. **Run (PROD).** `talkdisk_ops.py --job job.json` runs in a subprocess, from a PROD-local temp folder, with a timeout.
+5. **Run (PROD).** `talkdisk_ops.py --job job.json` runs in a subprocess, from a PROD-local temp folder, with a timeout: the job's own `timeout`, default 10 minutes (`--job-timeout`). On timeout the whole process tree is killed and the job finishes as `timeout` (exit code 124).
+   - It appends progress to `log.log` while it runs (`az` calls, wait polls, errors), so DEV sees live feedback.
    - Its exit code maps to a status: 0 `ok`, 1 `not_met`, 3 `rejected`, 4 `config_error`, 5 `failed`.
    - Its stdout is parsed into `data` and its stderr into `error`.
+   - **Stop:** DEV writes `stop.json` (and pings). A running job's process tree is killed within a second; the job finishes as `cancelled` (exit code 130) with its logs kept.
 6. **Finish (PROD).**
-   - The result goes to `outbox/` with `picked_up_at`, `started_at`, `finished_at`, approval details, host and agent version.
-   - The job file moves to `done/`.
+   - `error.json` (when it did not succeed) and `result.json` are written with `picked_up_at`, `started_at`, `finished_at`, approval details, host and agent version.
+   - **Last of all** the agent writes `finished`, containing the exit code (0 ok, 1 not_met, 3 rejected, 4 config_error, 5 failed/error, 6 expired, 7 agent_error, 124 timeout, 130 cancelled).
+   - If the agent itself fails while handling the job (not the operation), it writes `status: agent_error` with `error.json` (type, message, traceback) instead of leaving the job stuck as `running`.
 7. **Read and record (DEV).**
    - `get_result` (or the MCP background thread) reads the result and syncs it into `jobs.db` (see §10).
 8. **Cleanup.** After 24h, the job's files are deleted from the share. The audit row stays in `jobs.db`.
 
-If the agent crashes mid-run, it reports any job left in `running/` as an error on restart and **does not run it again**: each job runs at most once.
+If the agent crashes mid-run, it reports any job left `running` as an error on restart and **does not run it again**: each job runs at most once.
 
 ## 6. The operation catalog
 
@@ -145,7 +152,7 @@ Design rules, and the reason for each:
 | Rule | Why |
 |---|---|
 | Decisions are stored in `~/.talkdisk/approvals` on **PROD's local disk**; the agent refuses an approval folder inside the share | Anything that can write to the share (DEV, malware on DEV) must not be able to approve its own request |
-| PROD runs **its local copy** of the request, and the decision is bound to a SHA-256 of `{op, args}` | Editing `pending_approval/X.json` on the share after approval has no effect |
+| PROD runs **its local copy** of the request, and the decision is bound to a SHA-256 of `{op, args}` | Editing `jobs/<id>/main.json` on the share after approval has no effect |
 | `approve` shows the full script and asks you to type `approve`; non-interactive approval needs `--yes` | A deliberate human act, not a reflex |
 | A schedule is approved once by content hash; any edit resets it to `awaiting_approval` | A scheduled script can't be swapped after review |
 | One-off requests expire after `--approval-timeout` (1h) | Stale requests don't run hours later |
@@ -181,7 +188,7 @@ Tests cover 15 allowed and 37 blocked queries, including bypass attempts.
 
 ## 9. Cron schedules
 
-- **Definition.** DEV writes `schedules/<id>.json` with `{op, args, cron, tz, until, …}`. The ID comes from the same sequence as jobs.
+- **Definition.** DEV writes `schedules/<id>/main.json` (`{op, args, …}`, what to run; editing it needs re-approval) and then `schedules/<id>/schedule.json` (`{cron, tz, until}`, when to run; written last = the commit). The ID comes from the same sequence as jobs.
 - **Syntax.** Only **5-field cron** is accepted (`talkdisk_cron`): `*`, values, ranges, steps, lists, month and day names, Sunday as 0 or 7, and Vixie-style day-of-month **or** day-of-week matching. `@macros`, seconds fields, `L`, `W`, `#`, `?` and expressions that never fire (such as Feb 30) are rejected on both sides.
 - **End date.** Every schedule has an `until`. The agent rejects schedules that last longer than `--max-schedule-days` (30).
 - **Each poll, the agent:**
@@ -190,8 +197,8 @@ Tests cover 15 allowed and 37 blocked queries, including bypass attempts.
   - never fires twice in one minute, and never in the minute it was registered,
   - records `last_fired_minute` **before** running, so a crash can't cause a double run.
 - **No catch-up.** Missed minutes (agent down or busy) are skipped.
-- **Results.** Each run writes `schedules/runs/<id>/<minute>.json`. Status is kept in `schedules/state/<id>.json`: `active`, `disabled`, `awaiting_approval`, `rejected`, `expired` or `removed`.
-- **Pausing.** DEV writes `schedules/control/<id>.json` (`{disabled, until, set_by, reason}`); deleting it re-enables. While a pause is active the state is `disabled` and nothing fires; a timed pause (`until`) ends by itself. Runs missed during a pause are skipped, never caught up. A pause needs no approval and does not change the definition, so an approved schedule stays approved. An unreadable switch file fails safe (stays paused). The schedule's own `until` end date still applies.
+- **Results.** Each run gets a folder `schedules/<id>/runs/<minute>/` with `log.log`, `result.json`, `error.json` and `finished`, like a job. Status is kept in `schedules/<id>/state.json` (with `last_error` if the agent failed on this schedule): `active`, `disabled`, `awaiting_approval`, `rejected`, `expired` or `removed`.
+- **Pausing.** DEV writes `schedules/<id>/control.json` (`{disabled, until, set_by, reason}`); deleting it re-enables. While a pause is active the state is `disabled` and nothing fires; a timed pause (`until`) ends by itself. Runs missed during a pause are skipped, never caught up. A pause needs no approval and does not change the definition, so an approved schedule stays approved. An unreadable switch file fails safe (stays paused). The schedule's own `until` end date still applies.
 - **Removal.** DEV deletes the definition file (and its pause switch). Cleanup never deletes schedule definitions by age.
 - **One agent only.** Run only one agent per folder; two agents would both fire.
 

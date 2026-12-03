@@ -8,6 +8,9 @@ Registered for this folder in .mcp.json. Tools:
   prod_delta        info / head of a Delta table in blob storage
   prod_powershell   run a script (waits for human approval on prod in manual mode)
   prod_result       fetch a job result      prod_status   is the prod agent alive
+  prod_ping         pong from the prod agent, or its status for a task id
+  prod_queue        promote / demote a waiting task between the priority and normal queue
+  prod_stop         kill a running task / cancel a waiting one
   prod_schedule_add / _list / _disable / _enable / _remove / _runs   cron schedules run by the prod agent
   dev_requests / dev_reply / dev_kv            requests PROD sends back to DEV
   dev_databricks    Databricks CLI on DEV (profiles -> prod workspaces): login / profiles / run
@@ -33,7 +36,7 @@ import talkdisk_sql  # noqa: E402
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_WAIT = 240  # keep each tool call well under the harness's MCP call timeout
-META = ("wait", "note", "action")
+META = ("wait", "note", "action", "queue")
 
 _WAITP = {"type": "number", "description": "Max seconds this call blocks (default and max %d). "
                                           "If not finished, returns the job id; use prod_result." % MAX_WAIT}
@@ -50,8 +53,14 @@ _WAITARGS = {"timeout_sec": {"type": "number", "description": "wait: give up aft
 _DATA_NOTE = " Avoid pulling customer PII or financial details; results land on DEV and in your context."
 
 
+_QUEUE = {"type": "string", "enum": ["normal", "priority"],
+          "description": "Prod runs the priority queue first; a waiting normal task still runs after every 5 "
+                         "priority tasks. Default normal. Change later with prod_queue."}
+
+
 def _schema(props, required):
-    return {"type": "object", "properties": dict(props, note=_NOTE, wait=_WAITP), "required": required}
+    return {"type": "object", "properties": dict(props, note=_NOTE, wait=_WAITP, queue=_QUEUE),
+            "required": required}
 
 
 TOOLS = [
@@ -107,9 +116,38 @@ TOOLS = [
      "inputSchema": _schema({"script": {"type": "string"},
                              "timeout_sec": {"type": "number", "description": "default 600"}}, ["script"])},
     {"name": "prod_result",
-     "description": "Result of a job id (optionally wait up to `wait` seconds, max %d)." % MAX_WAIT,
-     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}, "wait": {"type": "number"}},
+     "description": "Result of a job id (optionally wait up to `wait` seconds, max %d). A job that is not "
+                    "finished returns its live log (log_tail); one that failed returns finish_code (non-zero) "
+                    "and the last log lines, including errors the prod agent itself hit. log_lines sets "
+                    "how many log lines to include (default 15)." % MAX_WAIT,
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}, "wait": {"type": "number"},
+                                                       "log_lines": {"type": "integer"}},
                      "required": ["id"]}},
+    {"name": "prod_ping",
+     "description": "Ping the PROD agent: returns pong=true (with what it is running now and how many tasks wait "
+                    "in the priority and normal queues) when it answers, within a few seconds even if a long "
+                    "job is running. With id, returns the agent's own status for that task: queue and position, "
+                    "running time, result code, or schedule state. No answer means the agent is down or stuck.",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "integer", "description": "task (job or schedule) id; omit for a plain ping"},
+         "timeout_sec": {"type": "number", "description": "default 10"}}}},
+    {"name": "prod_queue",
+     "description": "Promote a waiting task to the priority queue (queue=priority) or demote it back (queue=normal). "
+                    "Only tasks still waiting can move; a running task is never interrupted. Priority tasks run "
+                    "first, oldest id first; a waiting normal task runs after every 5 priority tasks.",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "integer"}, "queue": {"type": "string", "enum": ["priority", "normal"]},
+         "timeout_sec": {"type": "number"}}, "required": ["id", "queue"]}},
+    {"name": "prod_stop",
+     "description": "Stop a task on prod via the ping channel. Running: its whole process tree is killed and it "
+                    "finishes with status cancelled (exit code 130); partial effects of what it already did "
+                    "remain. Waiting in a queue or for approval: it never runs. DEV also writes stop.json in the "
+                    "task's folder so the queue cannot start it later. Either way the task ends as a finished "
+                    "task (status cancelled) with its logs kept. Finished tasks cannot be stopped. For a schedule, stops the run in progress only; use "
+                    "prod_schedule_disable / _remove to stop future runs.",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "integer"}, "reason": {"type": "string", "description": "recorded in the task's log"},
+         "timeout_sec": {"type": "number"}}, "required": ["id"]}},
     {"name": "prod_status", "description": "Is the PROD agent alive; queue and schedule counts.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "prod_history",
@@ -194,24 +232,35 @@ def _dump(obj):
     return json.dumps(obj, indent=2, ensure_ascii=False)
 
 
-def _wait_for_job(root, job_id, wait):
-    """Wait for a result; return early if the job needs approval or asks dev a question."""
+def _wait_for_job(root, job_id, wait, log_lines=None):
+    """Wait for a result; return early if the job needs approval or asks dev a question.
+
+    While a job is not finished the reply carries `log_tail` (its live log.log on the share); a job that
+    did not succeed carries the last lines of its log too, so prod-side errors are visible on DEV."""
     deadline = time.time() + wait
+
+    def live(d):
+        d["log_tail"] = dc.job_log(root, job_id, log_lines or 15)
+        return d
+
     while True:
         res = dc.get_result(root, job_id, wait=0)
         if res is not None:
+            failed = res.get("finish_code") != 0
+            if failed or log_lines:
+                res["log_tail"] = dc.job_log(root, job_id, log_lines or 15)
             return _dump(res), res.get("status") not in ("ok", "not_met")
-        if os.path.exists(os.path.join(root, "pending_approval", tc.job_name(job_id))):
-            return _dump({"id": job_id, "state": "awaiting_approval",
-                          "hint": "a person on prod must run `python prod_agent.py approve %d`; "
-                                  "then call prod_result(id=%d, wait=...)" % (job_id, job_id)}), False
+        if tc.chan_state(tc.jobs_dir(root), job_id) == "awaiting_approval":
+            return _dump(live({"id": job_id, "state": "awaiting_approval",
+                               "hint": "a person on prod must run `python prod_agent.py approve %d`; "
+                                       "then call prod_result(id=%d, wait=...)" % (job_id, job_id)})), False
         asks = dr.list_asks(root, job_id)
         if asks:
-            return _dump({"id": job_id, "state": "waiting_for_dev", "questions": asks,
-                          "hint": "answer with dev_reply, then call prod_result(id=%d)" % job_id}), False
+            return _dump(live({"id": job_id, "state": "waiting_for_dev", "questions": asks,
+                               "hint": "answer with dev_reply, then call prod_result(id=%d)" % job_id})), False
         if time.time() >= deadline:
-            return _dump({"id": job_id, "state": dc.job_state(root, job_id),
-                          "hint": "not finished yet; call prod_result later"}), False
+            return _dump(live({"id": job_id, "state": dc.job_state(root, job_id),
+                               "hint": "not finished yet; call prod_result later"})), False
         time.sleep(1.0)
 
 
@@ -222,10 +271,22 @@ def call_tool(name, args):
         if op not in talkdisk_ops.OPS:
             raise ValueError("unknown action for %s: %r" % (name, args.get("action")))
         op_args = {k: v for k, v in args.items() if k not in META and v is not None}
-        job_id = dc.submit(root, op, op_args, note=args.get("note") or "mcp:" + name)
+        job_id = dc.submit(root, op, op_args, note=args.get("note") or "mcp:" + name,
+                           queue=args.get("queue") or "normal")
         return _wait_for_job(root, job_id, min(float(args.get("wait", MAX_WAIT)), MAX_WAIT))
     if name == "prod_result":
-        return _wait_for_job(root, int(args["id"]), min(float(args.get("wait", 0)), MAX_WAIT))
+        return _wait_for_job(root, int(args["id"]), min(float(args.get("wait", 0)), MAX_WAIT),
+                             int(args["log_lines"]) if args.get("log_lines") else None)
+    if name == "prod_ping":
+        timeout = float(args.get("timeout_sec") or 10)
+        res = dc.task_status(root, int(args["id"]), timeout) if args.get("id") is not None else dc.ping(root, timeout)
+        return _dump(res), not res.get("ok")
+    if name == "prod_stop":
+        res = dc.stop_task(root, int(args["id"]), args.get("reason", ""), float(args.get("timeout_sec") or 15))
+        return _dump(res), not res.get("ok")
+    if name == "prod_queue":
+        res = dc.set_queue(root, int(args["id"]), args["queue"], float(args.get("timeout_sec") or 10))
+        return _dump(res), not res.get("ok")
     if name == "prod_status":
         return _dump(dc.agent_status(root)), False
     if name == "prod_history":

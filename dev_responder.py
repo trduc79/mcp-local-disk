@@ -97,10 +97,10 @@ def _log(root, msg):
 
 
 def _pending(root):
-    d = os.path.join(tc.to_dev_dir(root), "inbox")
-    if not os.path.isdir(d):
-        return []
-    return sorted(n for n in os.listdir(d) if n.endswith(".json") and tc.id_from_name(n) is not None)
+    """IDs of requests from prod that nobody has claimed or answered yet, ascending."""
+    base = tc.to_dev_dir(root)
+    return [i for i in tc.list_ids(base)
+            if os.path.exists(tc.id_file(base, i, tc.MAIN_FILE)) and tc.chan_state(base, i) == "queued"]
 
 
 def _is_expired(req):
@@ -111,19 +111,20 @@ def _is_expired(req):
         return False
 
 
-def _finish(root, name, src_sub, req, response):
+def _finish(root, rid, req, response):
     base = tc.to_dev_dir(root)
-    tc.write_json_atomic(os.path.join(base, "outbox", name), response)
+    folder = tc.id_dir(base, rid)
+    if response["status"] != "ok":
+        tc.write_json_atomic(os.path.join(folder, tc.ERROR_FILE),
+                             {"status": response["status"], "error": response.get("error")})
+    tc.write_json_atomic(os.path.join(folder, tc.RESULT_FILE), response)
     try:
         import talkdisk_metrics
         talkdisk_metrics.record_prod_request(req, response)
     except Exception:  # noqa: BLE001 - metrics must never block answering prod
         pass
-    req["answered_at"] = response["answered_at"]
-    req["result_status"] = response["status"]
-    src = os.path.join(base, src_sub, name)
-    tc.write_json_atomic(src, req)
-    os.replace(src, os.path.join(base, "done", name))
+    tc.log_line(folder, "ANSWERED status=%s by=%s" % (response["status"], response.get("answered_by")))
+    tc.write_finished(folder, 0 if response["status"] == "ok" else 1)  # last: prod waits for this marker
 
 
 def _handle_kv(req, kv_path=None):
@@ -145,24 +146,18 @@ def serve_once(root, kv_path=None):
     base = tc.to_dev_dir(root)
     with open(os.path.join(base, "dev.heartbeat"), "w", encoding="utf-8") as fh:
         fh.write("%s %s\n" % (tc.utcnow_iso(), socket.gethostname()))
-    for name in _pending(root):
-        inbox = os.path.join(base, "inbox", name)
+    for rid in _pending(root):
         try:
-            req = tc.read_json(inbox)
+            req = tc.read_json(tc.id_file(base, rid, tc.MAIN_FILE))
         except (FileNotFoundError, ValueError):
             continue
-        rid = tc.id_from_name(name)
         if req.get("kind") == "ask":
             if _is_expired(req):
-                _finish(root, name, "inbox", req, {"id": rid, "status": "expired",
+                _finish(root, rid, req, {"id": rid, "status": "expired",
                         "error": "prod stopped waiting", "answered_at": tc.utcnow_iso()})
                 _log(root, "EXPIRE id=%s ask" % rid)
             continue
-        running = os.path.join(base, "running", name)
-        try:
-            os.replace(inbox, running)  # claim
-        except FileNotFoundError:
-            continue
+        tc.write_state(base, rid, "running")  # claim
         resp = {"id": rid, "answered_at": None, "answered_by": "dev-responder"}
         if req.get("kind") not in KV_KINDS:
             resp.update(status="rejected", error="unknown kind %r" % req.get("kind"))
@@ -172,7 +167,7 @@ def serve_once(root, kv_path=None):
             except Exception as exc:  # noqa: BLE001
                 resp.update(status="error", error="%s: %s" % (type(exc).__name__, exc))
         resp["answered_at"] = tc.utcnow_iso()
-        _finish(root, name, "running", req, resp)
+        _finish(root, rid, req, resp)
         _log(root, "KV id=%s kind=%s key=%r job=%s status=%s" % (
             rid, req.get("kind"), (req.get("payload") or {}).get("key"), req.get("job_id"), resp["status"]))
 
@@ -191,9 +186,9 @@ def serve_forever(root, interval=1.0, kv_path=None, stop=None):
 
 def list_asks(root, job_id=None):
     out = []
-    for name in _pending(root):
+    for rid in _pending(root):
         try:
-            req = tc.read_json(os.path.join(tc.to_dev_dir(root), "inbox", name))
+            req = tc.read_json(tc.id_file(tc.to_dev_dir(root), rid, tc.MAIN_FILE))
         except (FileNotFoundError, ValueError):
             continue
         if req.get("kind") != "ask" or _is_expired(req):
@@ -208,11 +203,11 @@ def list_asks(root, job_id=None):
 
 
 def reply(root, req_id, answer, decline=False, by="dev"):
-    name = tc.job_name(req_id)
     base = tc.to_dev_dir(root)
-    inbox = os.path.join(base, "inbox", name)
     try:
-        req = tc.read_json(inbox)
+        if tc.chan_state(base, req_id) != "queued":
+            raise FileNotFoundError
+        req = tc.read_json(tc.id_file(base, req_id, tc.MAIN_FILE))
     except FileNotFoundError:
         raise ValueError("request %s is not pending (already answered, expired or unknown)" % req_id)
     if req.get("kind") != "ask":
@@ -222,7 +217,7 @@ def reply(root, req_id, answer, decline=False, by="dev"):
         resp.update(status="declined", error=answer)
     else:
         resp.update(status="ok", answer=answer)
-    _finish(root, name, "inbox", req, resp)
+    _finish(root, req_id, req, resp)
     _log(root, "%s id=%s job=%s" % ("DECLINE" if decline else "REPLY", req_id, req.get("job_id")))
     return resp
 

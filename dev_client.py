@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import talkdisk_common as tc
@@ -43,28 +44,41 @@ def _validate_dev(op, args):
     return talkdisk_ops.validate_job(op, args, prod_config=False)
 
 
-def submit(root, op, args=None, timeout=600, ttl=3600, note="", db=None):
+QUEUES = ("priority", "normal")
+
+
+def submit(root, op, args=None, timeout=600, ttl=21600, note="", db=None, queue="normal"):
+    """Queue a job for prod. queue="priority" runs it ahead of the normal queue (see ask_prod / set_queue)."""
+    if queue not in QUEUES:
+        raise ValueError("queue must be one of %s" % ", ".join(QUEUES))
     args = _validate_dev(op, args or {})
     budget = talkdisk_ops.wait_seconds(op, args)
     timeout = max(int(timeout), int(budget) + 60)
     if talkdisk_ops.needs_approval(op):
         ttl = max(int(ttl), 3600)
     tc.ensure_layout(root)
+    check_agent_layout(root)
     user, created = getpass.getuser(), tc.utcnow_iso()
     job_id = tc.next_job_id(root, tc.resolve_db(db), op, note, user, created,
                             extra=talkdisk_metrics.submission_columns("job", op, args, timeout, int(ttl)))
     job = {"id": job_id, "op": op, "args": args, "timeout": timeout, "ttl_sec": int(ttl),
-           "note": note, "submitted_by": user, "created_at": created}
-    tc.write_json_atomic(os.path.join(root, "inbox", tc.job_name(job_id)), job)
+           "note": note, "submitted_by": user, "created_at": created, "queue": queue}
+    tc.write_main(tc.jobs_dir(root), job_id, job)
     return job_id
 
 
 def get_result(root, job_id, wait=0.0, poll=1.0, db=None):
-    path = os.path.join(root, "outbox", tc.job_name(job_id))
+    """The job's result once its `finished` marker exists, else None (after waiting up to `wait` seconds).
+
+    Failures are results too (status failed / rejected / agent_error ...); the exit code is in
+    result["finish_code"] (0 = succeeded). Progress while it runs: job_log()."""
+    folder = tc.id_dir(tc.jobs_dir(root), job_id)
     deadline = time.time() + wait
     while True:
-        if os.path.exists(path):
-            res = tc.read_json(path)
+        code = tc.read_finished(folder)
+        if code is not None:
+            res = tc.read_json(os.path.join(folder, tc.RESULT_FILE))
+            res["finish_code"] = code
             try:  # record timings as soon as dev sees the result
                 talkdisk_metrics.sync(root, db)
             except Exception:  # noqa: BLE001 - metrics must never break result delivery
@@ -75,33 +89,153 @@ def get_result(root, job_id, wait=0.0, poll=1.0, db=None):
         time.sleep(poll)
 
 
+def job_log(root, job_id, lines=20):
+    """Last lines of the job's live log (jobs/<id>/log.log); empty until the prod agent picks it up."""
+    return tc.tail_log(tc.id_dir(tc.jobs_dir(root), job_id), lines)
+
+
 def job_state(root, job_id):
-    name = tc.job_name(job_id)
-    if os.path.exists(os.path.join(root, "outbox", name)):
-        return "finished"
-    for sub, state in (("pending_approval", "awaiting_approval (a person on prod must run "
-                                            "`python prod_agent.py approve %d`)" % job_id),
-                       ("running", "running"), ("inbox", "queued"), ("done", "done-no-result")):
-        if os.path.exists(os.path.join(root, sub, name)):
-            return state
-    return "unknown"
+    st = tc.chan_state(tc.jobs_dir(root), job_id)
+    return {"finished": "finished",
+            "awaiting_approval": "awaiting_approval (a person on prod must run "
+                                 "`python prod_agent.py approve %d`)" % job_id}.get(st, st)
+
+
+def _read_heartbeat(root):
+    """(timestamp, host, layout) from agent.heartbeat; layout is 1 for agents that predate id folders."""
+    with open(os.path.join(root, "agent.heartbeat"), "r", encoding="utf-8") as fh:
+        ts, _, rest = fh.read().strip().partition(" ")
+    words = rest.split()
+    layout = 1
+    for w in words[1:]:
+        if w.startswith("layout="):
+            layout = int(w[7:]) if w[7:].isdigit() else 1
+    return ts, (words[0] if words else ""), layout
+
+
+def check_agent_layout(root):
+    """Refuse to queue jobs for a live prod agent that uses another folder layout: it would never see them."""
+    try:
+        ts, host, layout = _read_heartbeat(root)
+        alive = (datetime.now(timezone.utc) - tc.parse_iso(ts)).total_seconds() < 60
+    except (FileNotFoundError, ValueError):
+        return
+    if alive and layout != tc.LAYOUT_VERSION:
+        raise RuntimeError("the prod agent on %s uses folder layout %s but this DEV uses layout %s; update "
+                           "the code on PROD and restart the agent" % (host, layout, tc.LAYOUT_VERSION))
+
+
+# ------------------------------------------------------- ping / status / queue (ping.json -> pong.json)
+
+def ask_prod(root, action, task_id=None, queue=None, timeout=10.0, poll=0.2, reason=None):
+    """Ask the prod agent something through the single request file ping.json and wait for its answer in
+    pong.json. action: ping | status (needs task_id) | promote | demote (need task_id) | set_queue.
+
+    The agent answers from a background thread, so a busy agent (long job running) still replies; an
+    answer that never comes means the agent is down or stuck. DEV is the only writer of ping.json and
+    the agent the only writer of pong.json, so the two files cannot be corrupted by concurrent writes."""
+    tc.ensure_layout(root)
+    req = {"nonce": uuid.uuid4().hex, "action": action, "asked_at": tc.utcnow_iso(), "by": getpass.getuser()}
+    if task_id is not None:
+        req["id"] = int(task_id)
+    if queue is not None:
+        req["queue"] = queue
+    if reason:
+        req["reason"] = str(reason)[:500]
+    t0 = time.time()
+    tc.write_json_atomic(os.path.join(root, tc.PING_FILE), req)
+    while True:
+        try:
+            ans = tc.read_json(os.path.join(root, tc.PONG_FILE))
+            if ans.get("nonce") == req["nonce"]:
+                ans["latency_sec"] = round(time.time() - t0, 2)
+                return ans
+        except (FileNotFoundError, ValueError):
+            pass
+        if time.time() - t0 >= timeout:
+            out = {"ok": False, "action": action, "error": "no answer from the prod agent within %ss" % timeout,
+                   "agent": {k: v for k, v in agent_status(root).items()
+                             if k in ("agent_alive", "heartbeat_age_sec", "agent_host", "layout")}}
+            if action == "ping":
+                out["pong"] = False
+            return out
+        time.sleep(poll)
+
+
+def ping(root, timeout=10.0):
+    """pong=True (plus what the agent is running and both queue lengths) when the prod agent is alive."""
+    return ask_prod(root, "ping", timeout=timeout)
+
+
+def task_status(root, task_id, timeout=10.0):
+    """The prod agent's own view of a task: queue and position, running time, result code, schedule state."""
+    return ask_prod(root, "status", task_id, timeout=timeout)
+
+
+def set_queue(root, task_id, queue, timeout=10.0):
+    """Promote a waiting task to the priority queue, or demote it back to the normal queue."""
+    if queue not in QUEUES:
+        raise ValueError("queue must be one of %s" % ", ".join(QUEUES))
+    return ask_prod(root, "promote" if queue == "priority" else "demote", task_id, timeout=timeout)
+
+
+def stop_task(root, task_id, reason="", timeout=15.0):
+    """Stop a task: kill it if it is running, cancel it if it is waiting (or waiting for approval).
+
+    Two steps, both by DEV: (1) write jobs/<id>/stop.json in the task's incoming folder, so the queue will
+    never start it (even if the agent is down or restarts) and a running one is killed within a second;
+    (2) ask the agent through ping.json for an immediate answer. Either way the task ends as a normal
+    finished task: `finished` marker (exit code 130), result.json status "cancelled", logs kept."""
+    tc.ensure_layout(root)
+    jobs = tc.jobs_dir(root)
+    marked = False
+    if os.path.exists(tc.id_file(jobs, task_id, tc.MAIN_FILE)):
+        if tc.read_finished(tc.id_dir(jobs, task_id)) is not None:
+            return {"ok": False, "id": int(task_id), "stop_marked": False,
+                    "error": "task %s already finished (exit code %s)" % (
+                        task_id, tc.read_finished(tc.id_dir(jobs, task_id)))}
+        tc.write_json_atomic(tc.id_file(jobs, task_id, tc.STOP_FILE), {
+            "id": int(task_id), "reason": str(reason or "")[:500], "by": getpass.getuser(), "at": tc.utcnow_iso()})
+        marked = True
+    res = ask_prod(root, "stop", task_id, timeout=timeout, reason=reason)
+    res["stop_marked"] = marked
+    if marked and not res.get("ok") and "already finished" in str(res.get("error")):
+        # The agent acted on stop.json before it read the ping: that is the stop working, not a failure.
+        try:
+            done = tc.read_json(tc.id_file(jobs, task_id, tc.RESULT_FILE))
+        except (FileNotFoundError, ValueError):
+            done = {}
+        if done.get("status") == "cancelled":
+            return {"ok": True, "id": int(task_id), "stop_marked": True, "action": "stop",
+                    "was": "waiting or running", "result": "cancelled by the agent from stop.json (status cancelled, "
+                    "exit code %s)" % tc.read_finished(tc.id_dir(jobs, task_id)), "latency_sec": res.get("latency_sec")}
+    if not res.get("ok") and marked and "no answer" in str(res.get("error")):
+        res["note"] = ("the agent did not answer, but jobs/%s/stop.json is written: the queue will not start it, "
+                       "and a running one is killed as soon as the agent is back" % tc.id_name(task_id))
+    return res
 
 
 def agent_status(root):
-    hb = os.path.join(root, "agent.heartbeat")
     info = {"root": root}
     try:
-        with open(hb, "r", encoding="utf-8") as fh:
-            ts, _, host = fh.read().strip().partition(" ")
+        ts, host, layout = _read_heartbeat(root)
         age = (datetime.now(timezone.utc) - tc.parse_iso(ts)).total_seconds()
-        info.update(agent_host=host, heartbeat=ts, heartbeat_age_sec=round(age, 1), agent_alive=age < 30)
-    except FileNotFoundError:
+        info.update(agent_host=host, heartbeat=ts, heartbeat_age_sec=round(age, 1), agent_alive=age < 30,
+                    layout=layout)
+        if layout != tc.LAYOUT_VERSION:
+            info["layout_mismatch"] = "agent uses layout %s, DEV expects %s: update PROD" % (layout, tc.LAYOUT_VERSION)
+    except (FileNotFoundError, ValueError):
         info.update(agent_alive=False, heartbeat=None)
-    for sub in tc.SUBDIRS + ("pending_approval",):
-        d = os.path.join(root, sub)
-        info[sub] = len([n for n in os.listdir(d) if n.endswith(".json")]) if os.path.isdir(d) else 0
+    counts = tc.count_states(tc.jobs_dir(root))
+    info.update(inbox=counts["queued"], running=counts["running"], done=counts["finished"],
+                pending_approval=counts["awaiting_approval"])
     sdir = tc.schedules_dir(root)
-    info["schedules"] = len([n for n in os.listdir(sdir) if n.endswith(".json")]) if os.path.isdir(sdir) else 0
+    info["schedules"] = len([i for i in tc.list_ids(sdir)
+                             if os.path.exists(tc.id_file(sdir, i, tc.MAIN_FILE))])
+    try:
+        info["last_agent_error"] = tc.read_json(os.path.join(root, "agent.last_error.json"))
+    except (FileNotFoundError, ValueError):
+        pass
     return info
 
 
@@ -123,20 +257,23 @@ def schedule_add(root, cron, op, args=None, days=7, tz="local", timeout=600, not
     sched = {"id": sid, "op": op, "args": args, "cron": expr, "tz": tz, "timeout": timeout,
              "note": note, "submitted_by": user, "created_at": created,
              "until": (now + timedelta(days=float(days))).isoformat(timespec="seconds")}
-    tc.write_json_atomic(os.path.join(tc.schedules_dir(root), tc.job_name(sid)), sched)
+    os.makedirs(tc.id_dir(tc.schedules_dir(root), sid), exist_ok=True)
+    main = {k: sched[k] for k in ("id", "op", "args", "timeout", "note", "submitted_by", "created_at")}
+    when = {k: sched[k] for k in ("id", "cron", "tz", "created_at", "until")}
+    tc.write_json_atomic(tc.id_file(tc.schedules_dir(root), sid, tc.MAIN_FILE), main)
+    tc.write_json_atomic(tc.id_file(tc.schedules_dir(root), sid, tc.SCHEDULE_FILE), when)  # last = the commit
     return sid
 
 
 def schedule_remove(root, sid):
-    try:
-        os.remove(os.path.join(tc.schedules_dir(root), tc.job_name(sid)))
-        removed = True
-    except FileNotFoundError:
-        removed = False
-    try:
-        os.remove(os.path.join(tc.schedule_control_dir(root), tc.job_name(sid)))
-    except FileNotFoundError:
-        pass
+    sdir = tc.schedules_dir(root)
+    removed = False
+    for name in (tc.SCHEDULE_FILE, tc.MAIN_FILE, tc.CONTROL_FILE):  # definition first: the agent sees it vanish
+        try:
+            os.remove(tc.id_file(sdir, sid, name))
+            removed = removed or name != tc.CONTROL_FILE
+        except FileNotFoundError:
+            pass
     return removed
 
 
@@ -162,7 +299,8 @@ def parse_duration(text):
 
 
 def _schedule_exists(root, sid):
-    return os.path.exists(os.path.join(tc.schedules_dir(root), tc.job_name(sid)))
+    sdir = tc.schedules_dir(root)
+    return all(os.path.exists(tc.id_file(sdir, sid, n)) for n in (tc.MAIN_FILE, tc.SCHEDULE_FILE))
 
 
 def schedule_disable(root, sid, duration=None, until=None, reason="", now=None):
@@ -192,14 +330,14 @@ def schedule_disable(root, sid, duration=None, until=None, reason="", now=None):
     ctl = {"id": int(sid), "disabled": True, "until": end.isoformat(timespec="seconds") if end else None,
            "set_at": now.isoformat(timespec="seconds"), "set_by": getpass.getuser(), "reason": reason or ""}
     tc.ensure_layout(root)
-    tc.write_json_atomic(os.path.join(tc.schedule_control_dir(root), tc.job_name(sid)), ctl)
+    tc.write_json_atomic(tc.id_file(tc.schedules_dir(root), sid, tc.CONTROL_FILE), ctl)
     return ctl
 
 
 def schedule_enable(root, sid):
     """Re-enable a paused schedule. Returns True if it had a pause switch."""
     try:
-        os.remove(os.path.join(tc.schedule_control_dir(root), tc.job_name(sid)))
+        os.remove(tc.id_file(tc.schedules_dir(root), sid, tc.CONTROL_FILE))
         return True
     except FileNotFoundError:
         if not _schedule_exists(root, sid):
@@ -210,7 +348,7 @@ def schedule_enable(root, sid):
 def schedule_pause_info(root, sid, now=None):
     """The active pause for a schedule as {'until': iso|None, 'set_at', 'set_by', 'reason'}, or None."""
     try:
-        ctl = tc.read_json(os.path.join(tc.schedule_control_dir(root), tc.job_name(sid)))
+        ctl = tc.read_json(tc.id_file(tc.schedules_dir(root), sid, tc.CONTROL_FILE))
     except (FileNotFoundError, ValueError):
         return None
     if not ctl.get("disabled"):
@@ -222,15 +360,15 @@ def schedule_pause_info(root, sid, now=None):
 
 def schedule_list(root):
     sdir = tc.schedules_dir(root)
-    if not os.path.isdir(sdir):
-        return []
-    names = {n for n in os.listdir(sdir) if n.endswith(".json") and tc.id_from_name(n) is not None}
-    names |= {n for n in os.listdir(os.path.join(sdir, "state")) if n.endswith(".json")}
     out = []
-    for name in sorted(names):
-        item = {"id": tc.id_from_name(name)}
+    for sid in tc.list_ids(sdir):
+        main_p, when_p = tc.id_file(sdir, sid, tc.MAIN_FILE), tc.id_file(sdir, sid, tc.SCHEDULE_FILE)
+        stf = tc.id_file(sdir, sid, tc.STATE_FILE)
+        if not (os.path.exists(main_p) or os.path.exists(stf)):
+            continue
+        item = {"id": sid}
         try:
-            s = tc.read_json(os.path.join(sdir, name))
+            s = dict(tc.read_json(main_p), **tc.read_json(when_p))
             args = dict(s.get("args") or {})
             if "script" in args:
                 args["script"] = args["script"][:200]
@@ -241,9 +379,11 @@ def schedule_list(root):
         except ValueError:
             item["definition"] = "unreadable"
         try:
-            st = tc.read_json(os.path.join(sdir, "state", name))
+            st = tc.read_json(stf)
             item.update({k: st.get(k) for k in ("status", "next_run", "last_run_at", "last_status",
                                                  "run_count", "error")})
+            if st.get("last_error"):
+                item["last_error"] = st["last_error"]  # the prod agent failed while handling this schedule
             if st.get("status") == "awaiting_approval":
                 item["hint"] = "a person on prod must run `python prod_agent.py approve %s`" % item["id"]
         except (FileNotFoundError, ValueError):
@@ -260,15 +400,19 @@ def schedule_list(root):
 
 
 def schedule_runs(root, sid, limit=5):
-    d = os.path.join(tc.schedules_dir(root), "runs", "%0*d" % (tc.ID_WIDTH, int(sid)))
+    """Latest runs of a schedule (each run is a folder with result.json, error.json, log.log, finished)."""
+    d = os.path.join(tc.id_dir(tc.schedules_dir(root), sid), "runs")
     if not os.path.isdir(d):
         return []
     runs = []
-    for n in sorted(x for x in os.listdir(d) if x.endswith(".json"))[-int(limit):]:
+    for n in sorted(x for x in os.listdir(d) if os.path.isdir(os.path.join(d, x)))[-int(limit):]:
         try:
-            runs.append(tc.read_json(os.path.join(d, n)))
+            res = tc.read_json(os.path.join(d, n, tc.RESULT_FILE))
         except (FileNotFoundError, ValueError):
-            pass
+            res = {"status": "running", "run": n}
+        res["finish_code"] = tc.read_finished(os.path.join(d, n))
+        res["log_tail"] = tc.tail_log(os.path.join(d, n), 5) if res["finish_code"] not in (None, 0) else None
+        runs.append(res)
     return runs
 
 
@@ -316,11 +460,23 @@ def main():
     for name in ("run", "submit"):
         p = sub.add_parser(name)
         _add_op_args(p)
-        p.add_argument("--ttl", type=int, default=3600, help="discard if not started within (s)")
+        p.add_argument("--ttl", type=int, default=21600,
+                       help="queue timeout: finish as timeout, unrun, if not started within (s), default 6h")
         if name == "run":
             p.add_argument("--wait", type=float, default=None, help="max seconds to wait (default timeout+60)")
     p = sub.add_parser("result"); p.add_argument("id", type=int); p.add_argument("--wait", type=float, default=0)
     sub.add_parser("status")
+    p = sub.add_parser("ping", help="ask the prod agent for a pong (and what it is doing)")
+    p.add_argument("--id", type=int, help="ask for the status of this task id instead")
+    p.add_argument("--timeout", type=float, default=10.0)
+    for qn, qh in (("promote", "move a waiting task to the priority queue"),
+                   ("demote", "move a waiting task back to the normal queue")):
+        p = sub.add_parser(qn, help=qh); p.add_argument("id", type=int); p.add_argument("--timeout", type=float, default=10.0)
+    p = sub.add_parser("stop", help="stop a running task (kill) or cancel a waiting one")
+    p.add_argument("id", type=int); p.add_argument("--reason", default=""); p.add_argument("--timeout", type=float, default=15.0)
+    p = sub.add_parser("log", help="show the live log of a job (-f to follow until it finishes)")
+    p.add_argument("id", type=int); p.add_argument("-n", type=int, default=50)
+    p.add_argument("-f", "--follow", action="store_true")
     sub.add_parser("sync", help="copy result timings from the share into the local jobs DB")
     p = sub.add_parser("stats", help="per-operation counts, success rate, timing percentiles")
     p.add_argument("--since", help="ISO date/time, e.g. 2026-12-01")
@@ -358,6 +514,32 @@ def main():
         if a.cmd == "status":
             print(json.dumps(agent_status(root), indent=2))
             return 0
+        if a.cmd == "ping":
+            res = task_status(root, a.id, a.timeout) if a.id is not None else ping(root, a.timeout)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if a.cmd == "stop":
+            res = stop_task(root, a.id, a.reason, a.timeout)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if a.cmd in ("promote", "demote"):
+            res = set_queue(root, a.id, "priority" if a.cmd == "promote" else "normal", a.timeout)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if a.cmd == "log":
+            folder = tc.id_dir(tc.jobs_dir(root), a.id)
+            shown = 0
+            while True:
+                lines = tc.tail_log(folder, 10 ** 6)
+                for ln in (lines[-a.n:] if not shown else lines[shown:]):
+                    print(ln)
+                shown = len(lines)
+                code = tc.read_finished(folder)
+                if code is not None or not a.follow:
+                    if code is not None:
+                        print("[finished, exit code %d]" % code)
+                    return 0 if code in (None, 0) else 1
+                time.sleep(1.0)
         if a.cmd == "sync":
             print(json.dumps(talkdisk_metrics.sync(root, a.db)))
             return 0

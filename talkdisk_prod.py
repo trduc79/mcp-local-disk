@@ -49,18 +49,17 @@ def request(kind, payload, timeout=120, root=None, db=None, poll=1.0):
     note = payload.get("question") or payload.get("key") or payload.get("prefix") or ""
     req_id = tc.next_request_id(root, tc.resolve_db(db, tc.PROD_DB_ENV, "requests.db"),
                                 kind, str(note)[:200], user, created)
-    name = tc.job_name(req_id)
-    tc.write_json_atomic(os.path.join(base, "inbox", name), {
+    tc.write_main(base, req_id, {
         "id": req_id, "kind": kind, "payload": payload,
         "job_id": int(job_id) if job_id and job_id.isdigit() else None,
         "timeout": int(timeout), "created_at": created,
         "submitted_by": user, "host": socket.gethostname(),
     })
-    out = os.path.join(base, "outbox", name)
+    folder = tc.id_dir(base, req_id)
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if os.path.exists(out):
-            res = tc.read_json(out)
+        if tc.read_finished(folder) is not None:  # written last, after result.json
+            res = tc.read_json(os.path.join(folder, tc.RESULT_FILE))
             if res.get("status") != "ok":
                 raise DevRequestError("dev request %d %s: %s" % (
                     req_id, res.get("status"), res.get("error", "")))

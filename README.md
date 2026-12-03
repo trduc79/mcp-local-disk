@@ -6,10 +6,12 @@ DEV writes a request file to that folder. The agent on PROD runs it, but only if
 
 ```
 DEV (AI harness)                     shared folder                       PROD
-mcp_server.py / dev_client.py ──► inbox/00000042.json ──claim──► running/ ──► prod_agent.py
-                              ◄── outbox/00000042.json ◄─────── result     └─► done/ (marked as run)
-                                  pending_approval/ ◄── powershell.run waits for a person on PROD
-                                  schedules/<id>.json ──► cron, run by PROD; results in schedules/runs/
+mcp_server.py / dev_client.py ──► jobs/00000042/main.json ──► prod_agent.py (priority queue, then normal)
+                              ◄── jobs/00000042/log.log          live progress while it runs
+                              ◄── jobs/00000042/result.json, error.json, then `finished` (exit code, 0 = ok)
+                              ──► jobs/00000042/stop.json         DEV stops it; status ends as "cancelled"
+                              ◄─► ping.json / pong.json           ping, task status, promote/demote, stop
+                                  schedules/<id>/main.json + schedule.json ──► cron; one folder per run
                               ◄── to_dev/ ◄── PROD asks DEV a question / reads or writes a value (CLI)
 ```
 
@@ -43,7 +45,7 @@ Run `python talkdisk_ops.py --list-ops` to print the catalog with its arguments.
 
 ## Human approval (PowerShell)
 
-With `--approval manual` (the default), approval-gated operations wait in `pending_approval/` until a person on PROD acts:
+With `--approval manual` (the default), approval-gated operations wait (state `awaiting_approval`) until a person on PROD acts:
 
 ```bat
 python prod_agent.py approvals            :: shows each waiting request, including the full script
@@ -143,7 +145,10 @@ Approve the server once in each tool. Details are in [docs/SETUP.md](docs/SETUP.
 | `prod_blob` | `list` / `show` / `exists` / `wait` / `break_lease` / `head` / `read` / `parquet`. Give a blob `url` (`https://<account>.blob.core.windows.net/<container>/<blob>`) or `account` + `container` + `name`; with neither account nor url, prod's default account is used. The account must always be in `TALKDISK_BLOB_ACCOUNTS` |
 | `prod_delta` | `info` / `head` |
 | `prod_powershell` | script; returns `awaiting_approval` until a person on prod approves |
-| `prod_result`, `prod_status` | fetch a result; is the agent alive |
+| `prod_result`, `prod_status` | fetch a result (a task that is still running returns its live `log_tail`; a failed one returns `finish_code` and the last log lines); is the agent alive |
+| `prod_ping` | `pong` from the prod agent (what it runs, queue lengths), or its own status for a task `id`; answered even while a long job runs |
+| `prod_queue` | promote a waiting task to the **priority** queue or demote it to **normal** (priority first; a waiting normal task runs after every 5 priority tasks). Any `prod_*` call also takes `queue` |
+| `prod_stop` | stop a task: kills a running one (whole process tree), cancels a waiting one. DEV writes `stop.json` so the queue never starts it; it ends as a finished task with status `cancelled` (exit code 130), logs kept |
 | `prod_schedule_add` / `_list` / `_disable` / `_enable` / `_remove` / `_runs` | cron schedules; `_disable` pauses for a `duration` (`30m`, `12h`, `3d`, `1d12h`), until a timestamp, or until `_enable` |
 | `prod_history`, `prod_stats` | audit trail and performance summary |
 | `dev_requests`, `dev_reply`, `dev_kv` | answer PROD's questions; the shared value store |
@@ -167,7 +172,7 @@ python talkdisk_prod.py kv-set etl.last_run "{\"rows\": 1234}"
 
 - **IDs:** strictly increasing, allocated from SQLite on the **sender's** local disk. Dev → prod IDs come from `.talkdisk/jobs.db` on DEV; prod → dev IDs from `.talkdisk/requests.db` on PROD. Never put these databases on the share, where SQLite locking is unreliable.
 - **Atomic writes:** every file is written as `*.tmp` and then renamed.
-- **Run once at most:** if the agent restarts while a job is in `running/`, the job is reported as an error and not re-run.
+- **Run once at most:** if the agent restarts while a job is `running`, the job is reported as an error and not re-run.
 - **TTL:** a job not started within its TTL (default 1h) comes back `expired`.
 - **Statuses:**
 

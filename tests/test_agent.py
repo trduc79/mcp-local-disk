@@ -22,7 +22,7 @@ def write_raw_job(env, job_id, body):
     """Bypass dev-side validation, like a tampered or hand-written job file."""
     tc.ensure_layout(env.root)
     job = dict({"id": job_id, "created_at": tc.utcnow_iso(), "ttl_sec": 3600}, **body)
-    tc.write_json_atomic(os.path.join(env.root, "inbox", tc.job_name(job_id)), job)
+    tc.write_main(tc.jobs_dir(env.root), job_id, job)
 
 
 def approve_cli(env, *args):
@@ -41,7 +41,10 @@ def test_file_and_blob_ops_end_to_end(env, agent):
     r1, r2 = result(env, j1), result(env, j2)
     assert r1["status"] == "ok" and r1["data"]["items"][0]["name"] == "x.csv"
     assert r2["status"] == "ok" and r2["data"]["lines"] == ["l1", "l2"]
-    assert os.path.exists(os.path.join(env.root, "done", tc.job_name(j1)))  # marked as run
+    folder = tc.id_dir(tc.jobs_dir(env.root), j1)
+    assert sorted(os.listdir(folder)) == ["finished", "log.log", "main.json", "result.json", "state.json"]
+    assert tc.read_finished(folder) == 0 and r1["finish_code"] == 0 and r2["finish_code"] == 0
+    assert "RUN op=file.list" in open(os.path.join(folder, "log.log")).read()
 
 
 def test_freeform_kinds_are_gone(env, agent):
@@ -80,7 +83,7 @@ def test_dev_rejects_bad_requests_before_submitting(env):
         dc.submit(env.root, "sql.select", {"host": "h", "query": "UPDATE t SET a=1"})
     with pytest.raises(ValueError):
         dc.submit(env.root, "blob.head", {"account": "acct1", "container": "raw", "name": "x", "lines": 500})
-    assert not os.path.exists(os.path.join(env.root, "inbox"))  # nothing was written
+    assert not os.path.exists(tc.jobs_dir(env.root))  # nothing was written
 
 
 def test_dev_validation_without_prod_allowlists(env, monkeypatch):
@@ -110,7 +113,7 @@ def test_powershell_waits_for_approval_then_runs(env, agent):
     assert "job-%d" % j in listing.stdout and "approved run" in listing.stdout  # reviewer sees script
 
     # DEV (or anyone with share access) swaps the script after the request: must have no effect.
-    share_copy = os.path.join(env.root, "pending_approval", tc.job_name(j))
+    share_copy = tc.id_file(tc.jobs_dir(env.root), j, tc.MAIN_FILE)
     tampered = tc.read_json(share_copy)
     tampered["args"] = {"script": "Remove-Item C:\\ -Recurse"}
     tc.write_json_atomic(share_copy, tampered)
@@ -208,7 +211,7 @@ def test_schedule_fires_once_per_matching_minute(env, monkeypatch):
 def test_schedule_rejected_when_invalid(env, monkeypatch):
     agent = make_agent(env)
     sid = dc.schedule_add(env.root, "0 * * * *", "file.exists", {"path": str(env.files)})
-    path = os.path.join(tc.schedules_dir(env.root), tc.job_name(sid))
+    path = tc.id_file(tc.schedules_dir(env.root), sid, tc.SCHEDULE_FILE)
     s = tc.read_json(path)
     s["args"] = {"path": "/etc/shadow"}
     tc.write_json_atomic(path, s)
@@ -228,7 +231,7 @@ def test_schedule_too_long_rejected(env):
 def test_schedule_expires_and_remove(env, monkeypatch):
     agent = make_agent(env)
     sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
-    path = os.path.join(tc.schedules_dir(env.root), tc.job_name(sid))
+    path = tc.id_file(tc.schedules_dir(env.root), sid, tc.SCHEDULE_FILE)
     s = tc.read_json(path)
     s["until"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
     tc.write_json_atomic(path, s)
@@ -259,7 +262,7 @@ def test_powershell_schedule_needs_approval_and_reapproval_on_edit(env, monkeypa
     assert len(r) == 1 and "v1" in r[0]["data"]["stdout"] and r[0]["approval"]["by"]
 
     # Edit the script on the share: approval no longer applies.
-    path = os.path.join(tc.schedules_dir(env.root), tc.job_name(sid))
+    path = tc.id_file(tc.schedules_dir(env.root), sid, tc.MAIN_FILE)  # main.json holds op + args
     s = tc.read_json(path)
     s["args"]["script"] = "Write-Output v2-sneaky"
     tc.write_json_atomic(path, s)
@@ -316,7 +319,7 @@ def test_timed_disable_resumes_by_itself(env, monkeypatch):
     agent.process_schedules()
     assert runs(env, sid) == [] and _sched(env, sid)["status"] == "disabled"
     # elapsed pause: rewrite the switch so it ended a minute ago
-    path = os.path.join(tc.schedule_control_dir(env.root), tc.job_name(sid))
+    path = tc.id_file(tc.schedules_dir(env.root), sid, tc.CONTROL_FILE)
     c = tc.read_json(path)
     c["until"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds")
     tc.write_json_atomic(path, c)
@@ -332,7 +335,7 @@ def test_unreadable_control_file_fails_safe(env, monkeypatch):
     monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
     sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files)})
     agent.process_schedules()
-    with open(os.path.join(tc.schedule_control_dir(env.root), tc.job_name(sid)), "w") as fh:
+    with open(tc.id_file(tc.schedules_dir(env.root), sid, tc.CONTROL_FILE), "w") as fh:
         fh.write("{not json")
     clock.now = datetime(2026, 12, 3, 10, 1, 1)
     agent.process_schedules()
@@ -352,4 +355,4 @@ def test_disable_validation_and_remove_cleans_switch(env):
         assert dc.parse_duration(text).total_seconds() == secs
     dc.schedule_disable(env.root, sid)
     assert dc.schedule_remove(env.root, sid)
-    assert not os.path.exists(os.path.join(tc.schedule_control_dir(env.root), tc.job_name(sid)))
+    assert not os.path.exists(tc.id_file(tc.schedules_dir(env.root), sid, tc.CONTROL_FILE))

@@ -111,7 +111,7 @@ def _error_text(res):
 
 
 def ingest_result(con, res, size, skew, created_at=None):
-    """Write one outbox result into the jobs row. Returns the column dict applied."""
+    """Write one job result (jobs/<id>/result.json) into the jobs row. Returns the column dict applied."""
     job_id = res.get("id")
     if job_id is None:
         return None
@@ -160,12 +160,13 @@ def sync(root, db_path=None):
     counts = {"jobs": 0, "schedule_runs": 0, "clock_skew_sec": skew}
     try:
         seen = {r[0] for r in con.execute("SELECT id FROM jobs WHERE result_seen_at IS NOT NULL")}
-        outbox = os.path.join(root, "outbox")
-        for name in sorted(os.listdir(outbox)) if os.path.isdir(outbox) else []:
-            jid = tc.id_from_name(name)
-            if jid is None or jid in seen or not name.endswith(".json"):
+        jobs = tc.jobs_dir(root)
+        for jid in tc.list_ids(jobs):
+            if jid in seen:
                 continue
-            path = os.path.join(outbox, name)
+            if tc.read_finished(tc.id_dir(jobs, jid)) is None:
+                continue  # not finished yet; result.json may be incomplete
+            path = tc.id_file(jobs, jid, tc.RESULT_FILE)
             try:
                 res = tc.read_json(path)
                 size = os.path.getsize(path)
@@ -179,14 +180,14 @@ def sync(root, db_path=None):
             except BaseException:
                 con.execute("ROLLBACK")
                 raise
-        runs_dir = os.path.join(tc.schedules_dir(root), "runs")
+        sdir = tc.schedules_dir(root)
         have = {(r[0], r[1]) for r in con.execute("SELECT schedule_id, scheduled_minute FROM schedule_runs")}
-        for sub in sorted(os.listdir(runs_dir)) if os.path.isdir(runs_dir) else []:
-            d = os.path.join(runs_dir, sub)
+        for sid in tc.list_ids(sdir):
+            d = os.path.join(tc.id_dir(sdir, sid), "runs")
             for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
-                if not name.endswith(".json"):
-                    continue
-                path = os.path.join(d, name)
+                if tc.read_finished(os.path.join(d, name)) is None:
+                    continue  # a run folder that is still running (or not a run folder)
+                path = os.path.join(d, name, tc.RESULT_FILE)
                 try:
                     res = tc.read_json(path)
                     size = os.path.getsize(path)

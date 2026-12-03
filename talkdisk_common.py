@@ -1,24 +1,37 @@
 """Shared helpers for the dev <-> prod file-based bridge.
 
-Folder layout under the shared root (both machines see the same folder):
+Every message has an ID, and every ID is a FOLDER, so a job can grow new files
+(logs, artifacts, ...) without changing the protocol. Layout 2 under the shared root,
+which both machines see:
 
     <root>/
-      inbox/     <id>.json          job written by DEV, waiting to run
-      running/   <id>.json          job claimed by PROD (atomic rename from inbox)
-      done/      <id>.json          job PROD has finished (marked as run)
-      outbox/    <id>.json          result written by PROD, read by DEV
-      pending_approval/ <id>.json   job waiting for a person on PROD to approve
-                                    (display copy; PROD runs its own local copy)
-      agent.heartbeat               PROD agent writes this every poll
+      layout.json                   {"layout": 2}
+      jobs/<id>/                    DEV -> PROD job
+        main.json                   IN   written by DEV (atomic): {op, args, ...}. No main.json = ignored
+        state.json                  PROD running | awaiting_approval   (claim / approval marker)
+        stop.json                   IN   written by DEV to stop the task: the queue never starts it, and a running
+                                         one is killed. The task still finishes normally, with status "cancelled"
+        queue.json                  PROD which queue it waits in after a promote/demote (else main.json "queue")
+        log.log                     OUT  appended by PROD while the job runs (live feedback)
+        result.json                 OUT  final result (status ok/failed/...)
+        error.json                  OUT  only when it did not succeed: what went wrong (+ traceback)
+        finished                    OUT  written LAST; its mere presence means "done". Content = exit
+                                         code: 0 succeeded, anything else failed
+      agent.heartbeat               PROD agent writes this every second ("<utc> <host> layout=2")
+      ping.json / pong.json         DEV asks, PROD answers (one writer each): ping, task status, promote/demote
+                                    {nonce, action, id?} -> {nonce, ok, pong?, ...}. Answered by a background
+                                    thread, so it works while a long job runs.
       agent.log                     PROD agent audit log
-      to_dev/                       reverse channel, PROD -> DEV requests
-        inbox/ running/ done/ outbox/   same lifecycle, roles swapped
-        dev.heartbeat               DEV responder writes this every poll
-        dev.log                     DEV responder audit log
-      schedules/                    cron schedules (NOT cleaned by age)
-        <id>.json                   written/removed by DEV (source of truth)
-        state/<id>.json             written by PROD (active/expired/rejected, next run)
-        runs/<id>/<YYYYMMDDTHHMM>.json   result of each run (cleaned after 1 day)
+      agent.last_error.json         last error the agent loop hit (shown by prod_status)
+      to_dev/<id>/                  reverse channel, PROD -> DEV request; same files, roles swapped
+        dev.heartbeat, dev.log      DEV responder
+      schedules/<id>/               cron schedule (definitions are NOT cleaned by age)
+        main.json                   IN   what to run: {op, args, note, ...}; editing it needs re-approval
+        schedule.json               IN   when to run: {cron, tz, until, ...}; written last = the commit
+        control.json                IN   DEV pause switch (absent = enabled)
+        state.json                  PROD active/disabled/expired/rejected, next run, last_error
+        runs/<YYYYMMDDTHHMM>/       one folder per run, same OUT files as a job (log.log, result.json,
+                                    error.json, finished); cleaned after 1 day
 
 Each direction numbers its own messages from a SQLite DB on the *sender's*
 local disk (never on the share: SQLite locking is unreliable over SMB/RDP):
@@ -29,12 +42,22 @@ Every file is written to "<name>.tmp" first and then renamed, so a reader never
 sees a half-written file. Stdlib only, Python 3.8+.
 """
 
+import contextlib
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
+import time
+import uuid
 from datetime import datetime, timezone
 
-SUBDIRS = ("inbox", "running", "done", "outbox")
+LAYOUT_VERSION = 2
+JOBS = "jobs"
+MAIN_FILE, SCHEDULE_FILE, CONTROL_FILE = "main.json", "schedule.json", "control.json"
+PING_FILE, PONG_FILE, QUEUE_FILE, STOP_FILE = "ping.json", "pong.json", "queue.json", "stop.json"
+STATE_FILE, RESULT_FILE, ERROR_FILE, LOG_FILE, FINISHED_FILE = (
+    "state.json", "result.json", "error.json", "log.log", "finished")
 ID_WIDTH = 8
 ROOT_ENV = "TALKDISK_ROOT"
 DATA_DIR_ENV = "TALKDISK_DATA_DIR"
@@ -67,6 +90,10 @@ def resolve_root(root=None):
     return root
 
 
+def jobs_dir(root):
+    return os.path.join(root, JOBS)
+
+
 def to_dev_dir(root):
     return os.path.join(root, TO_DEV)
 
@@ -75,27 +102,25 @@ def schedules_dir(root):
     return os.path.join(root, SCHEDULES)
 
 
-def schedule_control_dir(root):
-    """DEV-owned pause switches: schedules/control/<id>.json (absent = enabled)."""
-    return os.path.join(schedules_dir(root), "control")
-
-
 def channel_dirs(root):
-    """Both channel base folders: jobs to prod (root) and requests to dev."""
-    return (root, to_dev_dir(root))
+    """Both channel base folders: jobs to prod and requests to dev."""
+    return (jobs_dir(root), to_dev_dir(root))
 
 
 def ensure_layout(root):
-    for base in channel_dirs(root):
-        for sub in SUBDIRS:
-            os.makedirs(os.path.join(base, sub), exist_ok=True)
-    os.makedirs(os.path.join(root, "pending_approval"), exist_ok=True)
-    for sub in ("state", "runs", "control"):
-        os.makedirs(os.path.join(schedules_dir(root), sub), exist_ok=True)
+    for d in (jobs_dir(root), to_dev_dir(root), schedules_dir(root)):
+        os.makedirs(d, exist_ok=True)
+    marker = os.path.join(root, "layout.json")
+    if not os.path.exists(marker):
+        try:
+            write_json_atomic(marker, {"layout": LAYOUT_VERSION})
+        except OSError:
+            pass  # informational only; another process may be writing it right now
 
 
-def job_name(job_id):
-    return "%0*d.json" % (ID_WIDTH, int(job_id))
+def id_name(job_id):
+    """Folder name of an ID: zero padded, no extension."""
+    return "%0*d" % (ID_WIDTH, int(job_id))
 
 
 def id_from_name(name):
@@ -103,12 +128,143 @@ def id_from_name(name):
     return int(stem) if stem.isdigit() else None
 
 
+def id_dir(base, job_id):
+    return os.path.join(base, id_name(job_id))
+
+
+def id_file(base, job_id, filename):
+    return os.path.join(base, id_name(job_id), filename)
+
+
+def list_ids(base):
+    """IDs that have a folder under `base`, ascending."""
+    if not os.path.isdir(base):
+        return []
+    ids = []
+    for n in os.listdir(base):
+        i = id_from_name(n)
+        if i is not None and "." not in n and os.path.isdir(os.path.join(base, n)):
+            ids.append(i)
+    return sorted(ids)
+
+
+def read_state(base, job_id):
+    try:
+        return read_json(id_file(base, job_id, STATE_FILE))
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def write_state(base, job_id, state, **extra):
+    """Record the stage of an ID (running / awaiting_approval) next to its main.json."""
+    data = dict(extra, state=state, at=utcnow_iso())
+    write_json_atomic(id_file(base, job_id, STATE_FILE), data)
+    return data
+
+
+def read_finished(folder):
+    """Exit code stored in <folder>/finished (0 = succeeded), or None while the ID is not finished."""
+    try:
+        with open(os.path.join(folder, FINISHED_FILE), "r", encoding="utf-8") as fh:
+            text = fh.read().strip()
+    except FileNotFoundError:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return 1  # present but unreadable: it is finished, and we cannot call it a success
+
+
+def write_finished(folder, code):
+    """Write the `finished` marker. Call it LAST, after result.json / error.json / log.log are complete."""
+    tmp = os.path.join(folder, FINISHED_FILE + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("%d\n" % int(code))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, os.path.join(folder, FINISHED_FILE))
+
+
+def log_line(folder, msg):
+    """Append one timestamped line to <folder>/log.log (live feedback for DEV). Never raises."""
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, LOG_FILE), "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (utcnow_iso(), str(msg).replace("\n", " | ")))
+    except OSError:
+        pass
+
+
+def tail_log(folder, lines=20):
+    try:
+        with open(os.path.join(folder, LOG_FILE), "r", encoding="utf-8", errors="replace") as fh:
+            return [ln.rstrip("\n") for ln in fh.readlines()[-int(lines):]]
+    except FileNotFoundError:
+        return []
+
+
+def chan_state(base, job_id):
+    """finished | running | awaiting_approval | queued | unknown, from the files in the ID's folder."""
+    folder = id_dir(base, job_id)
+    if os.path.exists(os.path.join(folder, FINISHED_FILE)):
+        return "finished"
+    st = read_state(base, job_id)
+    if st and st.get("state"):
+        return st["state"]
+    if os.path.exists(os.path.join(folder, MAIN_FILE)):
+        return "queued"
+    return "unknown"
+
+
+def count_states(base):
+    out = {"queued": 0, "running": 0, "awaiting_approval": 0, "finished": 0}
+    for i in list_ids(base):
+        st = chan_state(base, i)
+        if st in out:
+            out[st] += 1
+    return out
+
+
+def write_main(base, job_id, data):
+    """DEV side: queue a request. main.json appears atomically, so PROD never sees half of it."""
+    os.makedirs(id_dir(base, job_id), exist_ok=True)
+    write_json_atomic(id_file(base, job_id, MAIN_FILE), data)
+
+
+@contextlib.contextmanager
+def tempdir(prefix="talkdisk-"):
+    """Temporary folder whose cleanup never raises. On Windows a folder can stay locked for a moment
+    (antivirus, a child process still holding it as cwd); that must not turn a finished job into an error."""
+    path = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield path
+    finally:
+        for attempt in range(6):
+            try:
+                shutil.rmtree(path)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                time.sleep(0.25 * (attempt + 1))
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def write_json_atomic(path, data):
-    tmp = path + ".tmp"
+    tmp = "%s.%s.tmp" % (path, uuid.uuid4().hex[:8])  # unique: two writers of one file must not share a temp
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
         fh.flush()
         os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def write_text_atomic(path, text):
+    tmp = "%s.%s.tmp" % (path, uuid.uuid4().hex[:8])
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
     os.replace(tmp, path)
 
 
@@ -129,7 +285,7 @@ def resolve_db(db=None, env=DB_ENV, default="jobs.db"):
 
 def _max_id_in_folder(channel_dir, extra_dirs=()):
     last = 0
-    for d in [os.path.join(channel_dir, sub) for sub in SUBDIRS] + list(extra_dirs):
+    for d in [channel_dir] + list(extra_dirs):
         if os.path.isdir(d):
             for name in os.listdir(d):
                 n = id_from_name(name)
@@ -241,7 +397,7 @@ def next_job_id(root, db_path, kind=None, note=None, submitted_by=None, created_
 
     `extra` sets audit columns (see JOB_COLUMNS) in the same insert.
     """
-    return next_id(root, root, db_path, "jobs", kind, note, submitted_by, created_at,
+    return next_id(root, jobs_dir(root), db_path, "jobs", kind, note, submitted_by, created_at,
                    extra_dirs=(schedules_dir(root),), extra=extra)
 
 

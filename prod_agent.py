@@ -35,11 +35,13 @@ import getpass
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
-import tempfile
+import threading
 import time
+import traceback
 from datetime import datetime, timedelta, timezone
 
 import talkdisk_common as tc
@@ -55,8 +57,15 @@ STATUS_BY_EXIT = {
     talkdisk_ops.EXIT_CONFIG: "config_error",
     talkdisk_ops.EXIT_RUNTIME: "failed",
 }
+# Exit code stored in the `finished` marker: 0 = succeeded, anything else = it did not.
+FINISH_CODE = {"ok": 0, "not_met": 1, "rejected": 3, "config_error": 4, "failed": 5, "error": 5,
+               "expired": 6, "agent_error": 7, "timeout": 124, "cancelled": 130}
+QUEUES = ("priority", "normal")
+NORMAL_AFTER = 5          # a waiting normal task runs after this many priority tasks since the last normal one
+PING_MAX_AGE_SEC = 600    # a request left in ping.json longer than this (e.g. from before a restart) is ignored
 MAX_OUTPUT_CHARS = 1_000_000
-DEFAULT_TIMEOUT = 600
+DEFAULT_TIMEOUT = 600          # a running job is killed after this many seconds unless its own timeout says otherwise
+QUEUE_TIMEOUT = 6 * 3600      # a job still waiting in a queue after this long finishes as "timeout", never run
 
 
 def log(root, msg):
@@ -97,37 +106,133 @@ def job_env(root, job_id, extra=None):
     return env
 
 
-def run_op(job, root, extra_env=None):
-    """Run one catalog operation in a subprocess (isolates hangs and crashes)."""
+def write_outputs(outdir, result, error=None):
+    """Write the OUT files of one job / schedule run: error.json (if it did not succeed), result.json, and
+    last of all `finished` holding the exit code, so DEV can treat the marker as "everything is there"."""
+    os.makedirs(outdir, exist_ok=True)
+    status = result.get("status")
+    code = FINISH_CODE.get(status, 1)
+    if error is None and status != "ok":
+        error = {"status": status, "exit_code": result.get("exit_code"),
+                 "error": result.get("error", result.get("error_text"))}
+    if error is not None:
+        tc.write_json_atomic(os.path.join(outdir, tc.ERROR_FILE), error)
+    tc.write_json_atomic(os.path.join(outdir, tc.RESULT_FILE), result)
+    tc.log_line(outdir, "FINISHED status=%s code=%d%s" % (status, code, " duration=%ss" % result["duration_sec"]
+                                                          if result.get("duration_sec") is not None else ""))
+    tc.write_finished(outdir, code)
+    return code
+
+
+def kill_tree(proc):
+    """Stop a subprocess and everything it started (az, pwsh, ...). Windows: taskkill /T; POSIX: process group."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=20)
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)  # started with start_new_session: pgid == pid
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:  # noqa: BLE001 - last resort: at least the direct child
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+class RunControl:
+    """Lets another thread (the ping thread) stop one operation, before or after its process has started."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.proc = None
+        self.reason = ""
+        self._lock = threading.Lock()
+
+    def attach(self, proc):
+        with self._lock:
+            self.proc = proc
+        if self.event.is_set():
+            kill_tree(proc)
+
+    def stop(self, reason=""):
+        self.reason = reason or ""
+        self.event.set()
+        with self._lock:
+            proc = self.proc
+        if proc is not None:
+            kill_tree(proc)
+
+
+def run_op(job, root, extra_env=None, outdir=None, control=None, default_timeout=DEFAULT_TIMEOUT):
+    """Run one catalog operation in a subprocess (isolates hangs and crashes).
+
+    The operation appends progress lines to <outdir>/log.log while it runs (TALKDISK_LOG_FILE).
+    `control` (RunControl) lets DEV stop it: the whole process tree is killed and status is "cancelled".
+    A job that runs longer than its timeout (job["timeout"], else default_timeout = 10 min) has its whole
+    process tree killed and finishes with status "timeout" (exit code 124)."""
     op, args = job.get("op"), job.get("args") or {}
     budget = talkdisk_ops.wait_seconds(op, args)
-    timeout = max(int(job.get("timeout") or DEFAULT_TIMEOUT), int(budget) + 60)
+    # +60s margin only for operations that wait on their own (file.wait, blob.wait, powershell.run)
+    timeout = max(int(job.get("timeout") or default_timeout), int(budget) + 60 if budget else 0)
     started, t0 = tc.utcnow_iso(), time.time()
     result = {"op": op, "status": "error", "exit_code": None}
-    with tempfile.TemporaryDirectory() as workdir:  # prod-local, not the share
-        path = os.path.join(workdir, "job.json")
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"op": op, "args": args}, fh)
-        try:
-            proc = subprocess.run(
-                [sys.executable, os.path.join(AGENT_DIR, "talkdisk_ops.py"), "--job", path],
-                cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout, stdin=subprocess.DEVNULL, env=job_env(root, job.get("id"), extra_env))
-            result.update(status=STATUS_BY_EXIT.get(proc.returncode, "failed"), exit_code=proc.returncode)
-            out, err = proc.stdout.strip(), proc.stderr.strip()
-            for key, text in (("data", out), ("error", err)):
-                if not text:
-                    continue
+    if outdir:
+        extra_env = dict(extra_env or {}, TALKDISK_LOG_FILE=os.path.join(outdir, tc.LOG_FILE))
+        tc.log_line(outdir, "RUN op=%s %s" % (op, describe(op, args)))
+    if control is not None and control.event.is_set():
+        result.update(status="cancelled", error={"message": _stopped_message(control, False)})
+    else:
+        with tc.tempdir() as workdir:  # prod-local, not the share
+            path = os.path.join(workdir, "job.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"op": op, "args": args}, fh)
+            kw = {"start_new_session": True} if os.name != "nt" else {
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, os.path.join(AGENT_DIR, "talkdisk_ops.py"), "--job", path],
+                    cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                    errors="replace", stdin=subprocess.DEVNULL, env=job_env(root, job.get("id"), extra_env), **kw)
+                if control is not None:
+                    control.attach(proc)
                 try:
-                    result[key] = json.loads(text)
-                except ValueError:
-                    result[key + "_text"] = text[:MAX_OUTPUT_CHARS]
-        except subprocess.TimeoutExpired:
-            result.update(status="timeout", error={"message": "killed after %ds" % timeout})
-        except Exception as exc:  # noqa: BLE001
-            result.update(status="error", error={"message": "%s: %s" % (type(exc).__name__, exc)})
+                    out, err = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    kill_tree(proc)
+                    proc.communicate()
+                    raise
+                if control is not None and control.event.is_set():
+                    result.update(status="cancelled", exit_code=proc.returncode,
+                                  error={"message": _stopped_message(control, True)})
+                else:
+                    result.update(status=STATUS_BY_EXIT.get(proc.returncode, "failed"), exit_code=proc.returncode)
+                    for key, text in (("data", out.strip()), ("error", err.strip())):
+                        if not text:
+                            continue
+                        try:
+                            result[key] = json.loads(text)
+                        except ValueError:
+                            result[key + "_text"] = text[:MAX_OUTPUT_CHARS]
+            except subprocess.TimeoutExpired:
+                result.update(status="timeout", error={"message": "running longer than its timeout: killed after %ds "
+                                                                  "(process tree)" % timeout})
+                if outdir:
+                    tc.log_line(outdir, "TIMEOUT: still running after %ds, killed" % timeout)
+            except Exception as exc:  # noqa: BLE001
+                result.update(status="error", error={"message": "%s: %s" % (type(exc).__name__, exc)})
     result.update(started_at=started, finished_at=tc.utcnow_iso(), duration_sec=round(time.time() - t0, 3))
     return result
+
+
+def _stopped_message(control, was_running):
+    return "%s on DEV's request%s" % ("cancelled while running (process tree killed; partial effects are possible)"
+                                       if was_running else "cancelled before it started",
+                                       ": " + control.reason if control.reason else "")
 
 
 # ------------------------------------------------------------------ approvals
@@ -193,7 +298,8 @@ class Approvals:
 # ------------------------------------------------------------------ the agent
 
 class Agent:
-    def __init__(self, root, allow, approval_mode, approval_ops, approvals, approval_timeout, max_days):
+    def __init__(self, root, allow, approval_mode, approval_ops, approvals, approval_timeout, max_days,
+                 job_timeout=DEFAULT_TIMEOUT, queue_timeout=QUEUE_TIMEOUT):
         self.root = root
         self.allow = allow
         self.approval_mode = approval_mode
@@ -201,8 +307,19 @@ class Agent:
         self.approvals = approvals
         self.approval_timeout = approval_timeout
         self.max_days = max_days
+        self.job_timeout = job_timeout      # default run time limit of a job
+        self.queue_timeout = queue_timeout  # default time a job may wait in a queue
+        self.jobs = tc.jobs_dir(root)
         self.sched_dir = tc.schedules_dir(root)
         self._sched_cache = {}
+        self._known = set()  # job ids already claimed/finished: skip them without touching the share
+        self._lock = threading.RLock()  # the ping thread and the job loop share the fields below
+        self.current = None             # {"id", "op", "since"} while a job runs
+        self._streak = 0                # priority tasks run since the last normal task
+        self._queue_of = {}             # job id -> "priority" | "normal" (cache of queue.json / main.json)
+        self._runs = {}                 # id (job or schedule) -> RunControl, while it is claimed / running
+        self._wait_meta = {}            # job id -> (created_at, queue time limit): read once per waiting job
+        self._last_nonce = self._last_answered_nonce()
 
     # -- policy
     def allowed(self, op):
@@ -230,102 +347,428 @@ class Agent:
         return None
 
     # -- one-off jobs
-    def _finish(self, name, src_sub, job, result, picked_up_at=None):
-        job_id = tc.id_from_name(name)
-        result = dict({"id": job_id, "host": socket.gethostname(), "agent_version": AGENT_VERSION,
+    def _finish(self, jid, job, result, picked_up_at=None, error=None):
+        """Write error.json / result.json, then the `finished` marker, and mark the job done."""
+        result = dict({"id": jid, "host": socket.gethostname(), "agent_version": AGENT_VERSION,
                        "picked_up_at": picked_up_at}, **result)
         result["result_written_at"] = tc.utcnow_iso()
-        tc.write_json_atomic(os.path.join(self.root, "outbox", name), result)
-        job["processed_at"] = tc.utcnow_iso()
-        job["result_status"] = result["status"]
-        src = os.path.join(self.root, src_sub, name)
+        code = write_outputs(tc.id_dir(self.jobs, jid), result, error)
+        self._known.add(jid)
+        log(self.root, "DONE id=%s op=%s status=%s code=%d" % (jid, (job or {}).get("op"), result["status"], code))
+
+    def _agent_error(self, jid, job, exc, where, picked_up_at=None):
+        """The agent itself failed on this job: tell DEV what happened instead of leaving it 'running'."""
+        err = {"type": type(exc).__name__, "message": str(exc), "where": where, "host": socket.gethostname(),
+               "agent_version": AGENT_VERSION, "at": tc.utcnow_iso(),
+               "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-4000:]}
+        log(self.root, "AGENT ERROR id=%s %s: %s: %s" % (jid, where, err["type"], err["message"]))
         try:
-            tc.write_json_atomic(src, job)
-            os.replace(src, os.path.join(self.root, "done", name))  # mark as run
-        except OSError:
-            tc.write_json_atomic(os.path.join(self.root, "done", name), job)
-        log(self.root, "DONE id=%s op=%s status=%s" % (job_id, job.get("op"), result["status"]))
+            self._finish(jid, job, {"status": "agent_error", "error": {
+                "message": "prod agent failed while %s: %s: %s" % (where, err["type"], err["message"]),
+                "traceback": err["traceback"], "details_file": "error.json"}}, picked_up_at, error=err)
+        except Exception as exc2:  # noqa: BLE001 - share unreachable: the loop log/last_error still records it
+            log(self.root, "AGENT ERROR id=%s could not write the error result: %s: %s" % (
+                jid, type(exc2).__name__, exc2))
+
+    # -- queues: a priority queue and a normal queue, FIFO by id inside each
+    def _queue_name(self, jid):
+        """Queue of a waiting job: queue.json (set by promote/demote) > main.json "queue" > normal."""
+        q = self._queue_of.get(jid)
+        if q is None:
+            q = "normal"
+            for name in (tc.QUEUE_FILE, tc.MAIN_FILE):
+                try:
+                    v = tc.read_json(tc.id_file(self.jobs, jid, name)).get("queue")
+                except (FileNotFoundError, ValueError, AttributeError):
+                    continue
+                if v in QUEUES:
+                    q = v
+                    break
+            self._queue_of[jid] = q
+        return q
+
+    def _waiting(self):
+        """Ids waiting to run, ascending, as (id, queue). Claimed / finished ids are skipped cheaply."""
+        out = []
+        for jid in tc.list_ids(self.jobs):
+            if jid in self._known:
+                continue
+            folder = tc.id_dir(self.jobs, jid)
+            if tc.read_state(self.jobs, jid) is not None or tc.read_finished(folder) is not None:
+                self._known.add(jid)  # claimed or finished already (e.g. awaiting approval)
+                continue
+            if os.path.exists(os.path.join(folder, tc.MAIN_FILE)):
+                if os.path.exists(os.path.join(folder, tc.STOP_FILE)):  # DEV stopped it before it started
+                    try:
+                        job = tc.read_json(os.path.join(folder, tc.MAIN_FILE))
+                    except (FileNotFoundError, ValueError):
+                        job = {"id": jid}
+                    self._cancel_unstarted(jid, job, "queued")
+                    continue
+                if self._queue_timed_out(jid):
+                    continue
+                out.append((jid, self._queue_name(jid)))
+        return out
+
+    def _queue_timed_out(self, jid):
+        """Finish a job that has waited in a queue longer than its limit (its ttl_sec, else the agent's
+        --queue-timeout, 6h) as "timeout" without running it. Returns True if it did."""
+        meta = self._wait_meta.get(jid)
+        if meta is None:
+            try:
+                job = tc.read_json(tc.id_file(self.jobs, jid, tc.MAIN_FILE))
+                created = tc.parse_iso(job["created_at"]) if job.get("created_at") else None
+                limit = float(job.get("ttl_sec") or self.queue_timeout)
+            except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
+                created, limit = None, self.queue_timeout
+            meta = self._wait_meta[jid] = (created, limit)
+        created, limit = meta
+        if created is None:
+            return False
+        waited = (datetime.now(timezone.utc) - created).total_seconds()
+        if waited <= limit:
+            return False
+        try:
+            job = tc.read_json(tc.id_file(self.jobs, jid, tc.MAIN_FILE))
+        except (FileNotFoundError, ValueError):
+            job = {"id": jid}
+        msg = "waited in the queue for %s (limit %s); not run" % (_dur(waited), _dur(limit))
+        tc.log_line(tc.id_dir(self.jobs, jid), "TIMEOUT in queue: " + msg)
+        self._finish(jid, job, {"status": "timeout", "error": {"message": msg}})
+        log(self.root, "QUEUE TIMEOUT id=%d %s" % (jid, msg))
+        return True
+
+    @staticmethod
+    def run_order(waiting, streak):
+        """Order in which waiting jobs run if nothing new arrives. Priority first; a normal job goes next
+        when the priority queue is empty, or after NORMAL_AFTER priority jobs since the last normal one."""
+        prio = [j for j, q in waiting if q == "priority"]
+        norm = [j for j, q in waiting if q != "priority"]
+        order = []
+        while prio or norm:
+            if prio and (not norm or streak < NORMAL_AFTER):
+                order.append(prio.pop(0))
+                streak += 1
+            else:
+                order.append(norm.pop(0))
+                streak = 0
+        return order
 
     def process_inbox(self):
-        pending = sorted(n for n in os.listdir(os.path.join(self.root, "inbox"))
-                         if n.endswith(".json") and tc.id_from_name(n) is not None)
-        for name in pending:  # sequential, lowest ID first
-            self.process_one(name)
+        while True:
+            with self._lock:  # choose AND claim under the lock: a stop/promote from the ping thread cannot race
+                waiting = self._waiting()
+                if not waiting:
+                    return
+                jid = self.run_order(waiting, self._streak)[0]
+                from_priority = self._queue_name(jid) == "priority"
+                picked = self._claim(jid)
+            self.process_one(jid, picked)  # re-pick after every job: promote/demote requests apply to the next one
+            with self._lock:
+                self._streak = self._streak + 1 if from_priority else 0
 
-    def process_one(self, name):
-        inbox = os.path.join(self.root, "inbox", name)
-        running = os.path.join(self.root, "running", name)
-        try:
-            os.replace(inbox, running)  # claim
-        except FileNotFoundError:
-            return
+    def _claim(self, jid):
         picked = tc.utcnow_iso()
-        job_id = tc.id_from_name(name)
+        tc.write_state(self.jobs, jid, "running", picked_up_at=picked, host=socket.gethostname())
+        tc.log_line(tc.id_dir(self.jobs, jid), "PICKED UP by %s (agent %s)" % (socket.gethostname(), AGENT_VERSION))
+        self._known.add(jid)
+        self._runs[jid] = RunControl()
+        return picked
+
+    def set_queue(self, jid, queue):
+        """Promote (priority) or demote (normal) a job that is still waiting. Returns the new state."""
+        if queue not in QUEUES:
+            raise ValueError("queue must be one of %s" % ", ".join(QUEUES))
+        with self._lock:
+            st = tc.chan_state(self.jobs, jid)
+            if st != "queued":
+                raise ValueError("task %d is %s; only a waiting (queued) task can change queue" % (jid, st))
+            tc.write_json_atomic(tc.id_file(self.jobs, jid, tc.QUEUE_FILE),
+                                 {"queue": queue, "at": tc.utcnow_iso(), "by": "dev"})
+            self._queue_of[jid] = queue
+            tc.log_line(tc.id_dir(self.jobs, jid), "QUEUE moved to %s queue" % queue)
+            log(self.root, "QUEUE id=%d -> %s" % (jid, queue))
+            return self._queue_info(jid)
+
+    def stop_task(self, jid, reason=""):
+        """DEV asked to stop a task: kill it if it is running, cancel it if it is still waiting or waiting for
+        approval. A finished task cannot be stopped. Returns what was done."""
+        with self._lock:
+            ctl = self._runs.get(jid)
+            if ctl is not None:
+                tc.log_line(tc.id_dir(self.jobs, jid) if os.path.isdir(tc.id_dir(self.jobs, jid))
+                            else tc.id_dir(self.sched_dir, jid), "STOP requested by DEV%s" % (": " + reason if reason else ""))
+                log(self.root, "STOP id=%d requested (running)%s" % (jid, ": " + reason if reason else ""))
+                ctl.stop(reason)
+                return {"id": jid, "was": "running", "result": "stop requested; the process tree is killed and "
+                        "the task finishes with status cancelled (exit code 130)"}
+            st = tc.chan_state(self.jobs, jid)
+            if st in ("queued", "awaiting_approval"):
+                try:
+                    job = tc.read_json(tc.id_file(self.jobs, jid, tc.MAIN_FILE))
+                except (FileNotFoundError, ValueError):
+                    job = {"id": jid}
+                self._cancel_unstarted(jid, job, st, reason)
+                return {"id": jid, "was": st, "result": "cancelled; it will not run (status cancelled, exit code 130)"}
+            if st == "finished":
+                raise ValueError("task %d already finished (exit code %s)" % (jid, tc.read_finished(tc.id_dir(self.jobs, jid))))
+            if os.path.exists(tc.id_file(self.sched_dir, jid, tc.MAIN_FILE)):
+                raise ValueError("schedule %d is not running a task right now; to keep it from running again use "
+                                 "prod_schedule_disable or prod_schedule_remove" % jid)
+            raise ValueError("unknown task id %d" % jid)
+
+    def _stop_reason(self, jid, fallback=""):
+        """Reason from DEV's stop.json (the incoming marker), else the one given in the ping."""
         try:
-            job = tc.read_json(running)
-        except Exception as exc:  # noqa: BLE001
-            return self._finish(name, "running", {}, {"status": "error",
-                                                      "error": {"message": "bad job file: %s" % exc}}, picked)
-        if job.get("id") != job_id:
-            return self._finish(name, "running", job, {"status": "error",
-                                                       "error": {"message": "id does not match filename"}}, picked)
-        if _expired(job):
-            return self._finish(name, "running", job, {"status": "expired",
-                                                       "error": {"message": "older than its ttl; not run"}}, picked)
-        err = self.precheck(job)
-        if err:
-            return self._finish(name, "running", job, err, picked)
-        op, args = job["op"], job["args"]
-        if self.gated(op):
-            key = "job-%d" % job_id
-            # Keep the authoritative copy on prod; the share copy is for display only.
-            self.approvals.request(key, {
-                "key": key, "kind": "job", "id": job_id, "op": op, "args": args,
-                "hash": content_hash(op, args), "note": job.get("note"),
-                "submitted_by": job.get("submitted_by"), "requested_at": tc.utcnow_iso(),
-                "picked_up_at": picked, "timeout": job.get("timeout")})
-            os.replace(running, os.path.join(self.root, "pending_approval", name))
-            log(self.root, "APPROVAL NEEDED id=%s op=%s %s by=%s note=%r" % (
-                job_id, op, describe(op, args), job.get("submitted_by"), job.get("note", "")))
+            return str(tc.read_json(tc.id_file(self.jobs, jid, tc.STOP_FILE)).get("reason") or fallback)
+        except (FileNotFoundError, ValueError, AttributeError):
+            return fallback
+
+    def _cancel_unstarted(self, jid, job, was, reason=""):
+        """Finish a task that never ran (waiting, or waiting for approval) as cancelled. Logs, state and
+        result files are written as for any other task."""
+        reason = reason or self._stop_reason(jid)
+        tc.log_line(tc.id_dir(self.jobs, jid), "CANCELLED before it started (was %s)%s" % (
+            was, ": " + reason if reason else ""))
+        self._finish(jid, job, {"status": "cancelled", "error": {
+            "message": "cancelled before it started on DEV's request%s" % (": " + reason if reason else "")}},
+            (tc.read_state(self.jobs, jid) or {}).get("picked_up_at"))
+        if was == "awaiting_approval":
+            self.approvals.archive("job-%d" % jid)
+        log(self.root, "STOP id=%d cancelled (%s)" % (jid, was))
+
+    def _queue_info(self, jid):
+        with self._lock:
+            waiting = self._waiting()
+            order = self.run_order(waiting, self._streak)
+            return {"queue": self._queue_name(jid),
+                    "position": order.index(jid) + 1 if jid in order else None,
+                    "ahead": order[:order.index(jid)] if jid in order else None,
+                    "priority_waiting": len([1 for _, q in waiting if q == "priority"]),
+                    "normal_waiting": len([1 for _, q in waiting if q != "priority"])}
+
+    # -- ping / pong: DEV writes ping.json, this agent answers in pong.json (see background_tick)
+    def _last_answered_nonce(self):
+        try:
+            return tc.read_json(os.path.join(self.root, tc.PONG_FILE)).get("nonce")
+        except (FileNotFoundError, ValueError, OSError):
+            return None
+
+    def heartbeat(self):
+        tc.write_text_atomic(os.path.join(self.root, "agent.heartbeat"),
+                             "%s %s layout=%d\n" % (tc.utcnow_iso(), socket.gethostname(), tc.LAYOUT_VERSION))
+
+    def background_tick(self):
+        """Heartbeat and ping answering. Runs on its own thread so DEV still gets a pong (and the heartbeat
+        stays fresh) while a long job occupies the main loop."""
+        self.heartbeat()
+        self.handle_ping()
+        self.enforce_stop_files()
+
+    def enforce_stop_files(self):
+        """stop.json (written by DEV in the job's incoming folder) is authoritative: kill the running job if
+        it appears, even when the ping that usually accompanies it was lost."""
+        with self._lock:
+            cur = self.current
+            jid = cur["id"] if cur and not cur.get("schedule") else None
+            ctl = self._runs.get(jid) if jid is not None else None
+            if ctl is None or ctl.event.is_set():
+                return
+            if os.path.exists(tc.id_file(self.jobs, jid, tc.STOP_FILE)):
+                reason = self._stop_reason(jid)
+                tc.log_line(tc.id_dir(self.jobs, jid), "STOP requested by DEV (stop.json)%s" % (
+                    ": " + reason if reason else ""))
+                log(self.root, "STOP id=%d requested via stop.json" % jid)
+                ctl.stop(reason)
+
+    def handle_ping(self):
+        try:
+            req = tc.read_json(os.path.join(self.root, tc.PING_FILE))
+        except (FileNotFoundError, ValueError):
             return
-        log(self.root, "RUN  id=%s op=%s %s by=%s note=%r" % (
-            job_id, op, describe(op, args), job.get("submitted_by"), job.get("note", "")))
-        self._finish(name, "running", job, run_op(job, self.root), picked)
+        nonce = req.get("nonce") if isinstance(req, dict) else None
+        if not nonce or nonce == self._last_nonce:
+            return
+        self._last_nonce = nonce
+        try:
+            age = (datetime.now(timezone.utc) - tc.parse_iso(req["asked_at"])).total_seconds()
+        except (KeyError, ValueError, TypeError):
+            age = 0
+        if age > PING_MAX_AGE_SEC:
+            log(self.root, "PING ignored (asked %ds ago)" % age)
+            return
+        action = req.get("action")
+        ans = {"nonce": nonce, "action": action, "ok": True, "host": socket.gethostname(),
+               "agent_version": AGENT_VERSION, "layout": tc.LAYOUT_VERSION, "answered_at": tc.utcnow_iso()}
+        try:
+            with self._lock:
+                cur = dict(self.current) if self.current else None
+            if action == "ping":
+                waiting = self._waiting()
+                ans.update(pong=True, running=cur,
+                           priority_waiting=len([1 for _, q in waiting if q == "priority"]),
+                           normal_waiting=len([1 for _, q in waiting if q != "priority"]),
+                           priority_streak=self._streak)
+            elif action == "status":
+                ans.update(self._task_status(int(req["id"]), cur))
+            elif action in ("promote", "demote", "set_queue"):
+                queue = {"promote": "priority", "demote": "normal"}.get(action) or req.get("queue")
+                ans.update(id=int(req["id"]), **self.set_queue(int(req["id"]), queue))
+            elif action == "stop":
+                ans.update(self.stop_task(int(req["id"]), str(req.get("reason") or "")))
+            else:
+                raise ValueError("unknown action %r (ping, status, promote, demote, stop)" % action)
+        except (ValueError, KeyError, TypeError) as exc:
+            ans.update(ok=False, error="%s: %s" % (type(exc).__name__, exc))
+        tc.write_json_atomic(os.path.join(self.root, tc.PONG_FILE), ans)
+        log(self.root, "PING %s id=%s ok=%s" % (action, req.get("id"), ans["ok"]))
+
+    def _task_status(self, jid, cur):
+        """What this agent knows about task `jid` (a job or a schedule)."""
+        folder = tc.id_dir(self.jobs, jid)
+        if os.path.exists(os.path.join(folder, tc.MAIN_FILE)):
+            st = tc.chan_state(self.jobs, jid)
+            out = {"id": jid, "kind": "job", "state": st, "log_tail": tc.tail_log(folder, 1)}
+            started = (tc.read_state(self.jobs, jid) or {}).get("picked_up_at")
+            if st == "queued":
+                out.update(self._queue_info(jid))
+            elif st == "running" and started:
+                out["running_for_sec"] = round((datetime.now(timezone.utc) - tc.parse_iso(started)).total_seconds())
+                out["is_current"] = bool(cur and cur.get("id") == jid)
+            elif st == "awaiting_approval":
+                out["hint"] = "a person on prod must run `python prod_agent.py approve %d`" % jid
+            elif st == "finished":
+                out["finish_code"] = tc.read_finished(folder)
+                try:
+                    out["result_status"] = tc.read_json(os.path.join(folder, tc.RESULT_FILE)).get("status")
+                except (FileNotFoundError, ValueError):
+                    pass
+            return out
+        sfolder = tc.id_dir(self.sched_dir, jid)
+        if os.path.exists(os.path.join(sfolder, tc.MAIN_FILE)):
+            st = self._sched_state(jid) or {}
+            out = {"id": jid, "kind": "schedule", "state": st.get("status", "pending"),
+                   "next_run": st.get("next_run"), "last_run_at": st.get("last_run_at"),
+                   "last_status": st.get("last_status"), "run_count": st.get("run_count")}
+            if st.get("last_error"):
+                out["last_error"] = st["last_error"]
+            return out
+        raise ValueError("unknown task id %d" % jid)
+
+    def process_one(self, jid, picked):
+        """Run a job that process_inbox has claimed (state running)."""
+        job = {"id": jid}
+        try:
+            try:
+                job = tc.read_json(tc.id_file(self.jobs, jid, tc.MAIN_FILE))
+            except Exception as exc:  # noqa: BLE001
+                return self._finish(jid, {}, {"status": "error",
+                                              "error": {"message": "bad job file: %s" % exc}}, picked)
+            if job.get("id") != jid:
+                return self._finish(jid, job, {"status": "error",
+                                               "error": {"message": "id does not match folder name"}}, picked)
+            if _expired(job):
+                return self._finish(jid, job, {"status": "timeout", "error": {
+                    "message": "waited in the queue longer than its limit (ttl_sec); not run"}}, picked)
+            err = self.precheck(job)
+            if err:
+                return self._finish(jid, job, err, picked)
+            op, args = job["op"], job["args"]
+            if self.gated(op):
+                key = "job-%d" % jid
+                # The authoritative copy stays on prod; request.json on the share is for display only.
+                self.approvals.request(key, {
+                    "key": key, "kind": "job", "id": jid, "op": op, "args": args,
+                    "hash": content_hash(op, args), "note": job.get("note"),
+                    "submitted_by": job.get("submitted_by"), "requested_at": tc.utcnow_iso(),
+                    "picked_up_at": picked, "timeout": job.get("timeout")})
+                with self._lock:
+                    self._runs.pop(jid, None)
+                    tc.write_state(self.jobs, jid, "awaiting_approval", picked_up_at=picked)
+                tc.log_line(tc.id_dir(self.jobs, jid), "WAITING for approval on prod (python prod_agent.py approve %d)" % jid)
+                log(self.root, "APPROVAL NEEDED id=%s op=%s %s by=%s note=%r" % (
+                    jid, op, describe(op, args), job.get("submitted_by"), job.get("note", "")))
+                return
+            log(self.root, "RUN  id=%s op=%s %s by=%s note=%r" % (
+                jid, op, describe(op, args), job.get("submitted_by"), job.get("note", "")))
+            self._run_claimed(jid, job, picked)
+        except Exception as exc:  # noqa: BLE001
+            self._agent_error(jid, job, exc, "running the job", picked)
+        finally:
+            with self._lock:
+                self._runs.pop(jid, None)
+
+    def _run_claimed(self, jid, job, picked, extra=None):
+        with self._lock:
+            ctl = self._runs.setdefault(jid, RunControl())
+            self.current = {"id": jid, "op": job.get("op"), "since": picked}
+        try:
+            result = run_op(job, self.root, outdir=tc.id_dir(self.jobs, jid), control=ctl,
+                            default_timeout=self.job_timeout)
+        finally:
+            with self._lock:
+                self.current = None
+        result.update(extra or {})
+        self._finish(jid, job, result, picked)
 
     def process_approvals(self):
         for req in list(self._approval_requests("job")):
-            key, job_id = req["key"], req["id"]
-            name = tc.job_name(job_id)
+            key, jid = req["key"], req["id"]
+            try:
+                self._process_approval(req, key, jid)
+            except Exception as exc:  # noqa: BLE001
+                self._agent_error(jid, {"id": jid, "op": req.get("op")}, exc, "handling the approval",
+                                  req.get("picked_up_at"))
+                self.approvals.archive(key)
+
+    def _process_approval(self, req, key, jid):
+        run = None
+        with self._lock:  # decide under the lock so a stop request cannot race with starting the run
+            if tc.chan_state(self.jobs, jid) != "awaiting_approval":
+                self.approvals.archive(key)  # cancelled meanwhile
+                return
+            if os.path.exists(tc.id_file(self.jobs, jid, tc.STOP_FILE)):  # DEV stopped it while it waited
+                self._cancel_unstarted(jid, {"id": jid, "op": req.get("op")}, "awaiting_approval")
+                return
             d = self.approvals.decision(key)
-            share_job = {"id": job_id, "op": req["op"], "note": req.get("note"),
+            share_job = {"id": jid, "op": req["op"], "note": req.get("note"),
                          "submitted_by": req.get("submitted_by")}
             picked = req.get("picked_up_at")
             if d is None:
                 age = (datetime.now(timezone.utc) - tc.parse_iso(req["requested_at"])).total_seconds()
                 if age > self.approval_timeout:
-                    self._finish(name, "pending_approval", share_job, {
-                        "status": "expired", "approval": {"decision": "expired", "requested_at": req["requested_at"],
-                                                          "at": tc.utcnow_iso()},
+                    self._finish(jid, share_job, {
+                        "status": "expired", "approval": {"decision": "expired",
+                                                          "requested_at": req["requested_at"], "at": tc.utcnow_iso()},
                         "error": {"message": "not approved within %ds" % self.approval_timeout}}, picked)
                     self.approvals.archive(key)
-                continue
+                return
             approval = {"decision": "approved" if d["approved"] else "rejected", "by": d["by"], "at": d["at"],
                         "requested_at": req["requested_at"], "reason": d.get("reason") or None}
             if not d["approved"]:
-                self._finish(name, "pending_approval", share_job, {
+                self._finish(jid, share_job, {
                     "status": "rejected", "approval": approval,
                     "error": {"message": "rejected on prod by %s: %s" % (d["by"], d.get("reason") or "")}}, picked)
             elif d["hash"] != req["hash"] or content_hash(req["op"], req["args"]) != req["hash"]:
-                self._finish(name, "pending_approval", share_job, {
+                self._finish(jid, share_job, {
                     "status": "rejected", "approval": approval,
                     "error": {"message": "approved content does not match; not run"}}, picked)
             else:
-                log(self.root, "RUN  id=%s op=%s approved_by=%s" % (job_id, req["op"], d["by"]))
-                job = dict(share_job, args=req["args"], timeout=req.get("timeout"))
-                result = run_op(job, self.root)
-                result["approval"] = approval
-                self._finish(name, "pending_approval", share_job, result, picked)
-            self.approvals.archive(key)
+                log(self.root, "RUN  id=%s op=%s approved_by=%s" % (jid, req["op"], d["by"]))
+                tc.write_state(self.jobs, jid, "running", picked_up_at=picked, host=socket.gethostname())
+                self._runs[jid] = RunControl()
+                tc.log_line(tc.id_dir(self.jobs, jid), "APPROVED by %s" % d["by"])
+                run = (dict(share_job, args=req["args"], timeout=req.get("timeout")), picked, approval)
+            if run is None:
+                self.approvals.archive(key)
+                return
+        job, picked, approval = run  # the (possibly long) run happens outside the lock
+        try:
+            self._run_claimed(jid, job, picked, {"approval": approval})
+        finally:
+            with self._lock:
+                self._runs.pop(jid, None)
+        self.approvals.archive(key)
 
     def _approval_requests(self, kind):
         for req in self.approvals.pending() + self._decided_requests():
@@ -342,16 +785,18 @@ class Agent:
         return out
 
     def recover(self):
-        """Jobs left in running/ by a crashed agent are reported, not re-run."""
-        for name in sorted(os.listdir(os.path.join(self.root, "running"))):
-            if name.endswith(".json") and tc.id_from_name(name) is not None:
-                self._finish(name, "running", {"id": tc.id_from_name(name)}, {
-                    "status": "error", "error": {"message": "agent restarted while job was running; not re-run"}})
-                log(self.root, "RECOVER id=%s" % tc.id_from_name(name))
+        """Jobs left 'running' by a crashed agent are reported, not re-run."""
+        for jid in tc.list_ids(self.jobs):
+            st = tc.read_state(self.jobs, jid)
+            if st and st.get("state") == "running" and tc.read_finished(tc.id_dir(self.jobs, jid)) is None:
+                self._finish(jid, {"id": jid}, {
+                    "status": "error", "error": {"message": "agent restarted while job was running; not re-run"}},
+                    st.get("picked_up_at"))
+                log(self.root, "RECOVER id=%s" % jid)
 
     # -- schedules
     def _sched_state_path(self, sid):
-        return os.path.join(self.sched_dir, "state", tc.job_name(sid))
+        return tc.id_file(self.sched_dir, sid, tc.STATE_FILE)
 
     def _sched_state(self, sid):
         try:
@@ -360,6 +805,7 @@ class Agent:
             return None
 
     def _sched_write(self, sid, state):
+        os.makedirs(tc.id_dir(self.sched_dir, sid), exist_ok=True)
         tc.write_json_atomic(self._sched_state_path(sid), state)
 
     @staticmethod
@@ -368,7 +814,7 @@ class Agent:
 
     def _sched_check(self, sid, sched):
         if sched.get("id") != sid:
-            return None, "id does not match filename"
+            return None, "id does not match folder name"
         err = self.precheck(sched)
         if err:
             return None, err["error"]["message"]
@@ -391,19 +837,19 @@ class Agent:
         if not os.path.isdir(self.sched_dir):
             return
         seen = set()
-        for name in sorted(os.listdir(self.sched_dir)):
-            sid = tc.id_from_name(name)
-            if sid is None or not name.endswith(".json"):
-                continue
+        for sid in tc.list_ids(self.sched_dir):
+            main_p = tc.id_file(self.sched_dir, sid, tc.MAIN_FILE)
+            sched_p = tc.id_file(self.sched_dir, sid, tc.SCHEDULE_FILE)  # written last by DEV: the commit
+            if not (os.path.exists(main_p) and os.path.exists(sched_p)):
+                continue  # DEV removed the definition (or has not finished writing it)
             seen.add(sid)
-            path = os.path.join(self.sched_dir, name)
             try:
-                mtime = os.path.getmtime(path)
+                mtime = (os.path.getmtime(main_p), os.path.getmtime(sched_p))
                 cached = self._sched_cache.get(sid)
                 if cached and cached[0] == mtime:
                     _, sched, cron = cached
                 else:
-                    sched = tc.read_json(path)
+                    sched = dict(tc.read_json(main_p), **tc.read_json(sched_p))  # main.json = what, schedule.json = when
                     cron, reason = self._sched_check(sid, sched)
                     self._sched_cache[sid] = (mtime, sched, cron)
                     if cron is None:
@@ -416,7 +862,7 @@ class Agent:
             except FileNotFoundError:
                 continue
             except Exception as exc:  # noqa: BLE001
-                log(self.root, "SCHED ERROR id=%s %s: %s" % (sid, type(exc).__name__, exc))
+                self._sched_error(sid, exc)
         for sid in list(self._sched_cache):
             if sid not in seen:
                 del self._sched_cache[sid]
@@ -433,7 +879,7 @@ class Agent:
         """The active pause switch for a schedule (DEV writes schedules/control/<id>.json), or None.
 
         Unreadable switch files fail safe: the schedule stays paused."""
-        path = os.path.join(tc.schedule_control_dir(self.root), tc.job_name(sid))
+        path = tc.id_file(self.sched_dir, sid, tc.CONTROL_FILE)
         try:
             ctl = tc.read_json(path)
         except FileNotFoundError:
@@ -450,6 +896,18 @@ class Agent:
             except ValueError:
                 until = None
         return {"until": until, "by": ctl.get("set_by"), "reason": ctl.get("reason", "")}
+
+    def _sched_error(self, sid, exc):
+        """A schedule tick failed inside the agent: log it and put it in the schedule's state for DEV."""
+        err = {"at": tc.utcnow_iso(), "type": type(exc).__name__, "message": str(exc),
+               "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]}
+        log(self.root, "SCHED ERROR id=%s %s: %s" % (sid, err["type"], err["message"]))
+        try:
+            state = self._sched_state(sid) or {"id": sid}
+            state["last_error"] = err
+            self._sched_write(sid, state)
+        except Exception:  # noqa: BLE001 - share unreachable; the log line above is all we can do
+            pass
 
     def _sched_approved(self, sid, sched):
         """True if a gated schedule has a matching approval; registers a request if not."""
@@ -524,21 +982,58 @@ class Agent:
             state["last_fired_minute"] = minute
             self._sched_write(sid, state)  # record before running: never double-fire
             log(self.root, "SCHED RUN id=%s minute=%s op=%s" % (sid, minute, sched["op"]))
-            res = run_op(dict(sched, id=sid), self.root,
-                         {"TALKDISK_SCHEDULE_ID": str(sid), "TALKDISK_SCHEDULE_MINUTE": minute})
+            run_dir = os.path.join(tc.id_dir(self.sched_dir, sid), "runs",
+                                   minute.replace("-", "").replace(":", ""))
+            os.makedirs(run_dir, exist_ok=True)
+            ctl = RunControl()
+            with self._lock:
+                self._runs[sid] = ctl
+                self.current = {"id": sid, "op": sched["op"], "since": tc.utcnow_iso(), "schedule": True}
+            try:
+                res = run_op(dict(sched, id=sid), self.root,
+                             {"TALKDISK_SCHEDULE_ID": str(sid), "TALKDISK_SCHEDULE_MINUTE": minute},
+                             outdir=run_dir, control=ctl, default_timeout=self.job_timeout)
+            finally:
+                with self._lock:
+                    self._runs.pop(sid, None)
+                    self.current = None
             res.update(schedule_id=sid, scheduled_minute=minute, host=socket.gethostname(),
                        agent_version=AGENT_VERSION)
             if approval:
                 res["approval"] = approval
-            run_dir = os.path.join(self.sched_dir, "runs", "%0*d" % (tc.ID_WIDTH, sid))
-            os.makedirs(run_dir, exist_ok=True)
-            tc.write_json_atomic(os.path.join(run_dir, minute.replace("-", "").replace(":", "") + ".json"), res)
+            write_outputs(run_dir, res)
             state.update(run_count=state.get("run_count", 0) + 1, last_status=res["status"],
                          last_run_at=res["finished_at"])
             log(self.root, "SCHED DONE id=%s minute=%s status=%s" % (sid, minute, res["status"]))
         state["next_run"] = cron.next_after(self._now(tz)).strftime("%Y-%m-%dT%H:%M") + (
             "Z" if tz == "utc" else " (prod local)")
         self._sched_write(sid, state)
+
+
+def _background_loop(agent, interval=1.0):
+    while True:
+        try:
+            agent.background_tick()
+        except Exception as exc:  # noqa: BLE001 - never let the ping thread die
+            log_loop_error(agent.root, exc)
+        time.sleep(interval)
+
+
+def log_loop_error(root, exc):
+    """Log an error the main loop hit, and leave agent.last_error.json so DEV (prod_status) can see it."""
+    try:
+        log(root, "ERROR loop: %s: %s" % (type(exc).__name__, exc))
+        tc.write_json_atomic(os.path.join(root, "agent.last_error.json"), {
+            "at": tc.utcnow_iso(), "host": socket.gethostname(), "agent_version": AGENT_VERSION,
+            "type": type(exc).__name__, "message": str(exc),
+            "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-4000:]})
+    except OSError:
+        pass  # share unreachable: nothing more we can do
+
+
+def _dur(sec):
+    sec = int(sec)
+    return "%dh%02dm" % (sec // 3600, sec % 3600 // 60) if sec >= 3600 else "%dm%02ds" % (sec // 60, sec % 60)
 
 
 def _expired(job):
@@ -632,6 +1127,11 @@ def main(argv=None):
                     help="prod-LOCAL folder for approval requests/decisions")
     ap.add_argument("--approval-timeout", type=int, default=3600,
                     help="reject a waiting one-off job after this many seconds")
+    ap.add_argument("--job-timeout", type=int, default=DEFAULT_TIMEOUT,
+                    help="kill a running job after this many seconds unless the job sets its own timeout (default 600)")
+    ap.add_argument("--queue-timeout", type=int, default=QUEUE_TIMEOUT,
+                    help="a job waiting in a queue longer than this (or its own ttl_sec) finishes as timeout "
+                         "without running (default 21600 = 6h)")
     ap.add_argument("--no-schedules", action="store_true", help="ignore cron schedules from dev")
     ap.add_argument("--max-schedule-days", type=int, default=30)
     ap.add_argument("--once", action="store_true", help="one pass, then exit")
@@ -642,21 +1142,24 @@ def main(argv=None):
     allow = tuple(p.strip() for p in a.allow.split(",") if p.strip())
     agent = Agent(root, allow, a.approval,
                   tuple(p.strip() for p in a.approval_ops.split(",") if p.strip()),
-                  Approvals(a.approval_dir, root), a.approval_timeout, a.max_schedule_days)
+                  Approvals(a.approval_dir, root), a.approval_timeout, a.max_schedule_days,
+                  a.job_timeout, a.queue_timeout)
     log(root, "START host=%s allow=%s approval=%s schedules=%s ops=%d" % (
         socket.gethostname(), ",".join(allow), a.approval, "off" if a.no_schedules else "on",
         len([o for o in talkdisk_ops.OPS if agent.allowed(o)])))
     agent.recover()
+    if not a.once:
+        threading.Thread(target=_background_loop, args=(agent,), daemon=True, name="talkdisk-ping").start()
     while True:
         try:
-            with open(os.path.join(root, "agent.heartbeat"), "w", encoding="utf-8") as fh:
-                fh.write("%s %s\n" % (tc.utcnow_iso(), socket.gethostname()))
+            if a.once:
+                agent.background_tick()
             agent.process_inbox()
             agent.process_approvals()
             if not a.no_schedules:
                 agent.process_schedules()
         except Exception as exc:  # noqa: BLE001 - keep the agent alive (e.g. share blip)
-            log(root, "ERROR loop: %s: %s" % (type(exc).__name__, exc))
+            log_loop_error(root, exc)
         if a.once:
             break
         time.sleep(a.interval)

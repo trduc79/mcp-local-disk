@@ -80,6 +80,8 @@ Useful options (pass them to `start_prod_agent.cmd` or `prod_agent.py`):
 | `--no-schedules` | off | Ignore cron schedules |
 | `--max-schedule-days 30` | 30 | Reject schedules that run longer than this |
 | `--interval 2` | 2 | Seconds between polls of the shared folder |
+| `--job-timeout 600` | 600 | Kill a running job (whole process tree) after this many seconds unless the job sets its own `timeout`; it finishes as `timeout` (exit code 124) |
+| `--queue-timeout 21600` | 21600 (6h) | A job still waiting in a queue after this long (or its own `ttl_sec`) finishes as `timeout` without running |
 
 To start it automatically at logon, use a task that runs only while you are logged on, so it sees `\\tsclient`:
 
