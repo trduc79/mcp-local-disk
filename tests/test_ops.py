@@ -1,0 +1,226 @@
+import os
+import threading
+import time
+
+import pytest
+
+import talkdisk_ops as ops
+from conftest import az_calls
+
+
+def run(op, **args):
+    return ops.execute(op, args)
+
+
+# ------------------------------------------------------------------ catalog
+
+def test_unknown_op_and_unknown_args_rejected(env):
+    code, p = run("cmd.run", script="dir")
+    assert code == ops.EXIT_REJECTED and "unknown operation" in p["message"]
+    code, p = run("file.exists", path=str(env.files), extra=1)
+    assert code == ops.EXIT_REJECTED and "unknown argument" in p["message"]
+
+
+def test_sql_select_validated_in_catalog(env):
+    code, p = run("sql.select", host="h", query="DROP TABLE t")
+    assert code == ops.EXIT_REJECTED and "SELECT" in p["message"]
+
+
+# -------------------------------------------------------------------- files
+
+def test_file_list_and_exists(env):
+    (env.files / "a.csv").write_text("x" * 10)
+    (env.files / "b.txt").write_text("y")
+    (env.files / "sub").mkdir()
+    (env.files / "sub" / "c.csv").write_text("zz")
+    code, p = run("file.list", path=str(env.files), pattern="*.csv")
+    assert code == 0 and [i["name"] for i in p["items"]] == ["a.csv"]
+    assert p["items"][0]["size"] == 10 and p["items"][0]["modified"].endswith("+00:00")
+    code, p = run("file.list", path=str(env.files), pattern="*.csv", recursive=True)
+    assert sorted(i["name"] for i in p["items"]) == ["a.csv", "c.csv"]
+    code, p = run("file.list", path=str(env.files), max_items=1)
+    assert p["truncated"] and p["count"] == 1
+    code, p = run("file.exists", path=str(env.files / "*.csv"))
+    assert p["exists"] and p["match_count"] == 1
+    code, p = run("file.exists", path=str(env.files / "nope.csv"))
+    assert code == 0 and not p["exists"]
+
+
+@pytest.mark.parametrize("bad", ["/etc/passwd", "{root}/../escape", "{root}/sub/../../x/*", "{root}/*/../../*"])
+def test_file_paths_outside_roots_rejected(env, bad):
+    code, p = run("file.exists", path=bad.format(root=env.files))
+    assert code == ops.EXIT_REJECTED, p
+
+
+def test_file_symlink_escape_rejected(env, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, env.files / "link")
+    code, p = run("file.list", path=str(env.files / "link"))
+    assert code == ops.EXIT_REJECTED
+
+
+def test_file_ops_need_configured_roots(env, monkeypatch):
+    monkeypatch.delenv("TALKDISK_FILE_ROOTS")
+    code, p = run("file.exists", path=str(env.files))
+    assert code == ops.EXIT_CONFIG and "TALKDISK_FILE_ROOTS" in p["message"]
+
+
+def test_file_wait_found_and_stable(env):
+    target = env.files / "late.csv"
+
+    def writer():
+        time.sleep(1.0)
+        target.write_text("part")
+        time.sleep(1.0)
+        target.write_text("partial-and-complete")
+    threading.Thread(target=writer).start()
+    code, p = run("file.wait", path=str(env.files / "*.csv"), timeout_sec=10, poll_sec=1,
+                  min_size=10, stable_sec=1.5)
+    assert code == 0 and p["found"] and p["stable"] and p["matches"][0]["size"] == 20
+
+
+def test_file_wait_timeout_is_not_met(env):
+    code, p = run("file.wait", path=str(env.files / "never.flag"), timeout_sec=1, poll_sec=1)
+    assert code == ops.EXIT_NOT_MET and p["found"] is False
+
+
+# -------------------------------------------------------------------- blobs
+
+def test_blob_list_show_exists(env):
+    (env.container / "2026").mkdir()
+    (env.container / "2026" / "a.csv").write_text("h1,h2\n1,2\n")
+    (env.container / "other.txt").write_text("x")
+    code, p = run("blob.list", account="acct1", container="raw", prefix="2026/")
+    assert code == 0 and [i["name"] for i in p["items"]] == ["2026/a.csv"]
+    item = p["items"][0]
+    assert item["size"] == 10 and item["lease"]["state"] == "available" and item["tier"] == "Hot"
+    code, p = run("blob.show", account="acct1", container="raw", name="2026/a.csv")
+    assert code == 0 and p["last_modified"] and p["lease"]["status"] == "unlocked"
+    assert run("blob.exists", account="acct1", container="raw", name="other.txt")[1]["exists"] is True
+    assert run("blob.exists", account="acct1", container="raw", name="nope")[1]["exists"] is False
+    assert all(c[c.index("--auth-mode") + 1] == "login" for c in az_calls(env))
+
+
+def test_blob_show_missing_is_runtime_error(env):
+    code, p = run("blob.show", account="acct1", container="raw", name="missing.csv")
+    assert code == ops.EXIT_RUNTIME and "BlobNotFound" in p["message"]
+
+
+def test_blob_account_allowlist_and_names(env):
+    assert run("blob.list", account="evilacct", container="raw")[0] == ops.EXIT_REJECTED
+    assert run("blob.list", account="acct1", container="Bad_Name")[0] == ops.EXIT_REJECTED
+    for name in ['a&calc', 'a|b', 'x"y', "a\nb", "/abs"]:
+        assert run("blob.show", account="acct1", container="raw", name=name)[0] == ops.EXIT_REJECTED, name
+    assert az_calls(env) == []  # nothing reached az
+
+
+def test_blob_not_logged_in_is_config_error(env, monkeypatch):
+    monkeypatch.setenv("FAKE_AZ_NOT_LOGGED_IN", "1")
+    code, p = run("blob.list", account="acct1", container="raw")
+    assert code == ops.EXIT_CONFIG and "az login" in p["message"]
+
+
+def test_blob_wait(env):
+    def later():
+        time.sleep(1.0)
+        (env.container / "flag.done").write_text("ok")
+    threading.Thread(target=later).start()
+    code, p = run("blob.wait", account="acct1", container="raw", name="flag.done", timeout_sec=10, poll_sec=1)
+    assert code == 0 and p["found"] and p["size"] == 2
+    code, p = run("blob.wait", account="acct1", container="raw", name="never", timeout_sec=1, poll_sec=1)
+    assert code == ops.EXIT_NOT_MET
+
+
+def test_blob_break_lease(env):
+    (env.container / "locked.csv").write_text("x")
+    lease_dir = env.blobs / ".lease" / "acct1" / "raw"
+    lease_dir.mkdir(parents=True)
+    (lease_dir / "locked.csv.json").write_text('{"status": "locked", "state": "leased", "duration": "infinite"}')
+    code, p = run("blob.break_lease", account="acct1", container="raw", name="locked.csv")
+    assert code == 0 and p["lease_before"]["state"] == "leased" and p["lease_after"]["state"] == "broken"
+
+
+def test_blob_head_and_read(env):
+    lines = ["col_a,col_b"] + ["%d,%d" % (i, i * 2) for i in range(500)]
+    (env.container / "big.csv").write_text("\n".join(lines) + "\n")
+    code, p = run("blob.head", account="acct1", container="raw", name="big.csv", lines=5)
+    assert code == 0 and p["lines"] == lines[:5]
+    code, p = run("blob.head", account="acct1", container="raw", name="big.csv", lines=200)
+    assert code == ops.EXIT_REJECTED  # max 100 lines
+    code, p = run("blob.head", account="acct1", container="raw", name="big.csv")
+    assert p["lines_returned"] == 100
+    code, p = run("blob.read", account="acct1", container="raw", name="big.csv", max_bytes=50)
+    assert code == 0 and p["truncated"] and p["bytes_returned"] == 50
+    code, p = run("blob.read", account="acct1", container="raw", name="big.csv")
+    assert not p["truncated"] and p["text"].splitlines() == lines
+    (env.container / "bin.dat").write_bytes(b"PAR1\x00\x01\x02")
+    assert run("blob.head", account="acct1", container="raw", name="bin.dat")[0] == ops.EXIT_REJECTED
+
+
+def test_blob_parquet(env):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+    import decimal
+    tbl = pa.table({"id": list(range(50)), "name": ["n%d" % i for i in range(50)],
+                    "amt": pa.array([decimal.Decimal("1.25")] * 50, pa.decimal128(10, 2))})
+    pq.write_table(tbl, str(env.container / "t.parquet"), row_group_size=20)
+    code, p = run("blob.parquet", account="acct1", container="raw", name="t.parquet", rows=3)
+    assert code == 0 and p["num_rows"] == 50 and p["num_row_groups"] == 3
+    assert [s["name"] for s in p["schema"]] == ["id", "name", "amt"]
+    assert p["rows"] == [[0, "n0", "1.25"], [1, "n1", "1.25"], [2, "n2", "1.25"]]
+    code, p = run("blob.parquet", account="acct1", container="raw", name="t.parquet", rows=2, columns=["name"])
+    assert p["columns"] == ["name"] and p["rows"] == [["n0"], ["n1"]]
+    code, p = run("blob.parquet", account="acct1", container="raw", name="t.parquet", columns=["nope"])
+    assert code == ops.EXIT_REJECTED
+
+
+def _make_delta(env):
+    dl = pytest.importorskip("deltalake")
+    pa = pytest.importorskip("pyarrow")
+    path = env.container / "tables" / "txs"
+    dl.write_deltalake(str(path), pa.table({"id": [1, 2], "region": ["eu", "us"]}), partition_by=["region"])
+    dl.write_deltalake(str(path), pa.table({"id": [3], "region": ["eu"]}), mode="append")
+    return path
+
+
+def test_delta_info(env):
+    _make_delta(env)
+    code, p = run("delta.info", account="acct1", container="raw", path="tables/txs", history=5)
+    assert code == 0, p
+    assert p["version"] == 1 and p["partition_columns"] == ["region"]
+    assert [f["name"] for f in p["schema"]] == ["id", "region"]
+    assert [h["version"] for h in p["history"]] == [1, 0]
+    assert p["history"][0]["operation"] == "WRITE"
+
+
+def test_delta_info_missing_table(env):
+    code, p = run("delta.info", account="acct1", container="raw", path="tables/none")
+    assert code == ops.EXIT_RUNTIME and "no Delta log" in p["message"]
+
+
+def test_delta_head(env, monkeypatch):
+    path = _make_delta(env)
+    import deltalake
+    real = deltalake.DeltaTable
+    seen = {}
+
+    def local_table(uri, version=None, storage_options=None):
+        seen.update(uri=uri, opts=storage_options)
+        return real(str(path), version=version)
+    monkeypatch.setattr(deltalake, "DeltaTable", local_table)
+    code, p = run("delta.head", account="acct1", container="raw", path="tables/txs", rows=10)
+    assert code == 0, p
+    assert seen["uri"] == "abfss://raw@acct1.dfs.core.windows.net/tables/txs"
+    assert seen["opts"] == {"use_azure_cli": "true"}
+    assert sorted(r[p["columns"].index("id")] for r in p["rows"]) == [1, 2, 3] and p["version"] == 1
+
+
+# ---------------------------------------------------------------- powershell
+
+def test_powershell_runs_and_reports_failure(env):
+    code, p = run("powershell.run", script="Write-Output 'hello'")
+    assert code == 0 and "FAKE-PWSH ran" in p["stdout"] and "hello" in p["stdout"]
+    code, p = run("powershell.run", script="Write-Error x\nexit 7")
+    assert code == ops.EXIT_RUNTIME and p["exit_code"] == 7
+    assert ops.needs_approval("powershell.run") and not ops.needs_approval("blob.show")
