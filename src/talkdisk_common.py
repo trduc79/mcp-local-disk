@@ -64,6 +64,7 @@ LAYOUT_VERSION = 2
 JOBS = "jobs"
 MAIN_FILE, SCHEDULE_FILE, CONTROL_FILE = "main.json", "schedule.json", "control.json"
 PING_FILE, PONG_FILE, QUEUE_FILE, STOP_FILE = "ping.json", "pong.json", "queue.json", "stop.json"
+REARM_FILE = "rearm.json"       # schedules/<id>/rearm.json: "enable a completed schedule again" (dashboard switch); the agent consumes it
 RETRY_FILE = "retry.json"       # schedules/<id>/retry.json: "run this schedule once now" (dashboard Retry); stop.json there = force stop
 STATE_FILE, RESULT_FILE, ERROR_FILE, LOG_FILE, FINISHED_FILE = (
     "state.json", "result.json", "error.json", "log.log", "finished")

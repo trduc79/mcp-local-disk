@@ -1052,7 +1052,17 @@ class Agent:
                 log(self.root, "SCHED EXPIRED id=%s" % sid)
             return
         if state.get("status") == "completed":
-            return
+            rearm = tc.id_file(self.sched_dir, sid, tc.REARM_FILE)
+            if not os.path.exists(rearm):
+                return
+            try:    # enabled again from the dashboard: a fresh max_runs window starts from the runs so far
+                os.remove(rearm)
+            except OSError:
+                pass
+            state.update(status="active", count_base=state.get("run_count", 0),
+                         succ_base=state.get("succeeded_count", 0))
+            self._sched_write(sid, state)
+            log(self.root, "SCHED REARMED id=%s (completed schedule enabled again)" % sid)
         pause = self._sched_pause(sid)
         if pause is not None:
             if state.get("status") != "disabled" or state.get("disabled_until") != pause["until"]:
@@ -1129,7 +1139,8 @@ class Agent:
                          succeeded_count=state.get("succeeded_count", 0) + (res["status"] == "ok"))
             log(self.root, "SCHED DONE id=%s minute=%s status=%s" % (sid, minute, res["status"]))
             max_runs = int(sched.get("max_runs", 0))
-            counted = state["succeeded_count"] if sched.get("count_succeeded_only") else state["run_count"]
+            counted = (state["succeeded_count"] - state.get("succ_base", 0)) if sched.get("count_succeeded_only") \
+                else (state["run_count"] - state.get("count_base", 0))
             if max_runs > 0 and counted >= max_runs:
                 state.update(status="completed", next_run=None)
                 self._sched_write(sid, state)

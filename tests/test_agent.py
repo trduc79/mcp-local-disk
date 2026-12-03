@@ -496,3 +496,18 @@ def test_dashboard_force_stop_only_for_a_running_schedule_run(env, monkeypatch):
     agent.enforce_stop_files()
     assert ctl.event.is_set() and "dashboard" in ctl.reason
     assert not os.path.exists(tc.id_file(tc.schedules_dir(env.root), sid, tc.STOP_FILE))   # never hits a later run
+
+
+def test_completed_schedule_rearm_runs_again(env, monkeypatch):
+    agent = make_agent(env)
+    start = datetime(2026, 12, 3, 10, 0, 5)
+    clock = Clock(start)
+    monkeypatch.setattr(pa.Agent, "_now", staticmethod(clock))
+    sid = dc.schedule_add(env.root, "* * * * *", "file.exists", {"path": str(env.files / "*.csv")}, max_runs=1)
+    agent.process_schedules()
+    _tick_minutes(agent, clock, start, 3)
+    assert _state(env, sid)["status"] == "completed" and len(runs(env, sid)) == 1
+    tc.write_json_atomic(tc.id_file(tc.schedules_dir(env.root), sid, tc.REARM_FILE), {"id": sid})   # what the dashboard switch writes
+    _tick_minutes(agent, clock, start + timedelta(minutes=3), 3)
+    st = _state(env, sid)
+    assert len(runs(env, sid)) == 2 and st["status"] == "completed" and st["run_count"] == 2   # a new window of 1 run
