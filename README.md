@@ -1,6 +1,6 @@
 # talkdisk: dev ↔ prod bridge over a shared folder
 
-The AI harness on **DEV** has no network path to production. **PROD** can reach SQL Server, the VM disk and Azure Blob Storage. Both machines can see the same folder: DEV's `C:\talkdisk`, which PROD sees as `\\tsclient\Z\talkdisk` through RDP drive redirection.
+The AI harness on **DEV** has no network path to production. **PROD** can reach SQL Server, the VM disk and Azure Blob Storage. Both machines can see the same folder: DEV's `C:\talkdisk`, which PROD sees as `\\tsclient\Z\talkdisk` through RDP drive redirection (the path is configurable via `--root`, `TALKDISK_ROOT` or the prod `.env`, so a local mount such as `/mnt/c/talkdisk` works too).
 
 DEV writes a request file to that folder. The agent on PROD runs it, but only if it is one of a **fixed catalog of operations**. PROD then writes the result back.
 

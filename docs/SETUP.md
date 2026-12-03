@@ -7,7 +7,7 @@ The two machines:
 - **DEV:** has the AI harness. It runs Windows, with WSL in our setup.
 - **PROD:** has network access to SQL Server, the VM disk and Azure. You reach it over RDP from DEV, with DEV's drive redirected.
 
-Both see one folder: **DEV `C:\talkdisk`**, which WSL sees as `/mnt/c/talkdisk` and PROD sees as `\\tsclient\Z\talkdisk`. If your drive mapping differs, change the paths throughout this guide.
+Both see one folder: **DEV `C:\talkdisk`**, which WSL sees as `/mnt/c/talkdisk` and PROD sees as `\\tsclient\Z\talkdisk`. If your drive mapping differs, change the paths throughout this guide. On PROD the path is configurable: pass `--root`, set `TALKDISK_ROOT`, or put `TALKDISK_ROOT=...` in the prod `.env` (e.g. `\\tsclient\Z\talkdisk` over RDP, or a local path such as `/mnt/c/talkdisk` or `C:\talkdisk` when both sides run on one machine). Order of precedence: `--root`, environment variable, `.env`; `start_prod_agent.cmd` falls back to `\\tsclient\Z\talkdisk`.
 
 > Before connecting the bridge to real production, get InfoSec approval and complete the P0 items in [TODO.md](TODO.md). The bridge lets an AI on DEV act on PROD.
 

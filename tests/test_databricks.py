@@ -113,3 +113,19 @@ def test_default_data_dir_is_project_local_and_gitignored(monkeypatch):
     assert subprocess.run(["git", "check-ignore", "-q", tc.resolve_db()], cwd=os.path.dirname(tc.DEFAULT_DATA_DIR)).returncode == 0
     monkeypatch.setenv("TALKDISK_DATA_DIR", "/tmp/x")
     assert tc.resolve_db(default="kv.db") == "/tmp/x/kv.db"
+
+
+def test_shared_root_from_flag_env_or_dotenv(env, monkeypatch):
+    import talkdisk_common as tc
+    monkeypatch.setenv("TALKDISK_ROOT", "x")      # lets monkeypatch undo what the .env loader sets
+    monkeypatch.delenv("TALKDISK_ROOT")
+    (env.tmp / "my.env").write_text("TALKDISK_ROOT=/mnt/c/talkdisk\n")
+    monkeypatch.setenv("TALKDISK_ENV_FILE", str(env.tmp / "my.env"))
+    assert tc.resolve_root("/explicit") == "/explicit"
+    assert tc.resolve_root() == "/mnt/c/talkdisk"            # from .env
+    monkeypatch.setenv("TALKDISK_ROOT", "\\\\tsclient\\Z\\talkdisk")
+    assert tc.resolve_root() == "\\\\tsclient\\Z\\talkdisk"  # real env beats .env
+    monkeypatch.delenv("TALKDISK_ROOT")
+    (env.tmp / "my.env").write_text("# nothing\n")
+    with pytest.raises(SystemExit):
+        tc.resolve_root()

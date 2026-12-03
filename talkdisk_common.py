@@ -55,10 +55,14 @@ def parse_iso(value):
 
 def resolve_root(root=None):
     root = root or os.environ.get(ROOT_ENV)
+    if not root:  # last resort: TALKDISK_ROOT in the .env file (the real environment always wins)
+        import talkdisk_sql
+        talkdisk_sql.load_env_file()
+        root = os.environ.get(ROOT_ENV)
     if not root:
         raise SystemExit(
-            "Shared folder not set. Pass --root or set %s "
-            "(dev e.g. /mnt/c/talkdisk, prod e.g. \\\\tsclient\\Z\\talkdisk)." % ROOT_ENV
+            "Shared folder not set. Pass --root, set %s, or put %s=... in .env "
+            "(dev e.g. /mnt/c/talkdisk, prod e.g. \\\\tsclient\\Z\\talkdisk)." % (ROOT_ENV, ROOT_ENV)
         )
     return root
 
