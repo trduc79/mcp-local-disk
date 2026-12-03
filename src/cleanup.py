@@ -18,6 +18,7 @@ import shutil
 import time
 
 import talkdisk_common as tc
+import talkdisk_sql
 
 
 def _newest(path):
@@ -33,6 +34,7 @@ def _newest(path):
 
 
 def main():
+    talkdisk_sql._ensure_env()  # always load .env (real environment variables win)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", help="shared folder (or env %s)" % tc.ROOT_ENV)
     ap.add_argument("--max-age-hours", type=float, default=24.0)

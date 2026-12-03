@@ -32,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import talkdisk_common as tc
+import talkdisk_sql
 
 DEFAULT_PORTS = {"dev": 8765, "prod": 8766}
 MAX_JOBS = 100
@@ -544,6 +545,7 @@ def open_browser(url):
 
 
 def main(argv=None):
+    talkdisk_sql._ensure_env()  # always load .env (real environment variables win)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("role", choices=["dev", "prod"])
     ap.add_argument("--root", help="shared folder (or env %s)" % tc.ROOT_ENV)

@@ -25,6 +25,7 @@ import time
 from datetime import datetime, timezone
 
 import talkdisk_common as tc
+import talkdisk_sql
 
 KV_ENV = "TALKDISK_KV_DB"
 KV_KINDS = ("kv_get", "kv_set", "kv_delete", "kv_list")
@@ -223,6 +224,7 @@ def reply(root, req_id, answer, decline=False, by="dev"):
 
 
 def main():
+    talkdisk_sql._ensure_env()  # always load .env (real environment variables win)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", help="shared folder (or env %s)" % tc.ROOT_ENV)
     ap.add_argument("--kv-db", help="local KV SQLite (or env %s, default <project>/.talkdisk/kv.db)" % KV_ENV)

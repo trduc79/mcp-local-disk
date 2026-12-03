@@ -37,6 +37,7 @@ import talkdisk_common as tc
 import talkdisk_cron
 import talkdisk_metrics
 import talkdisk_ops
+import talkdisk_sql
 import talkdisk_bundle
 import talkdisk_update
 
@@ -494,6 +495,7 @@ def _add_op_args(p):
 
 
 def main():
+    talkdisk_sql._ensure_env()  # always load .env (real environment variables win)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", help="shared folder (or env %s)" % tc.ROOT_ENV)
     ap.add_argument("--db", help="local SQLite job-ID DB (or env %s)" % tc.DB_ENV)

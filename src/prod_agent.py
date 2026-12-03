@@ -48,6 +48,7 @@ from datetime import datetime, timedelta, timezone
 import talkdisk_common as tc
 import talkdisk_cron
 import talkdisk_ops
+import talkdisk_sql
 import talkdisk_update
 
 AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1306,6 +1307,7 @@ def agent_cli(argv):
 
 
 def main(argv=None):
+    talkdisk_sql._ensure_env()  # always load .env (real environment variables win)
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] in ("agents", "stop-agent", "kill") or (
             len(argv) > 2 and argv[0] == "--root" and argv[2] in ("agents", "stop-agent", "kill")):
