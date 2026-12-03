@@ -22,7 +22,9 @@ set "PY=python"
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 echo [talkdisk] agent starting, shared folder %TALKDISK_ROOT%
 :run
-"%PY%" src\prod_agent.py --root "%TALKDISK_ROOT%" %*
+REM Approval is asked on DEV by the Claude Code permission prompt (.claude/settings.json), not on prod.
+REM Pass "--approval manual" after this line's arguments to bring back the prod-side gate.
+"%PY%" src\prod_agent.py --root "%TALKDISK_ROOT%" --approval off %*
 set "RC=%ERRORLEVEL%"
 REM Exit code 75 = the agent deployed a signed update (agent.update) and asks to be started again.
 REM Keep this loop small and stable: cmd.exe reads a running .cmd file as it goes, so this launcher is

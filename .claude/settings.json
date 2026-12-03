@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "ask": [
+      "mcp__talkdisk__prod_powershell"
+    ]
+  }
+}
