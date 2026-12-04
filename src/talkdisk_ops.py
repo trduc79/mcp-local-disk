@@ -339,7 +339,7 @@ OPS = {
     # Free-form code. Gated by human approval on prod (prod_agent --approval manual).
     "powershell.run": {"write": True, "approval": True, "args": {
         "script": (str, True, None, _script),
-        "timeout_sec": ((int, float), False, 600, _clamp(1, 3 * 3600)),
+        "timeout_sec": ((int, float), False, 3600, _clamp(1, 3 * 3600)),
     }},
     # Code deployment. The signature (not an approval) is the gate; one-off: never run from a schedule.
     "agent.update": {"write": True, "one_off": True, "args": {
@@ -445,7 +445,7 @@ def validate_job(op, args, prod_config=True):
 def wait_seconds(op, args):
     """How long an op may block on its own (dev uses this to size the job timeout)."""
     if op.endswith(".wait") or op == "powershell.run":
-        default = 600 if op == "powershell.run" else 300
+        default = 3600 if op == "powershell.run" else 300
         return float((args or {}).get("timeout_sec") or default)
     return 0.0
 

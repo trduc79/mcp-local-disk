@@ -52,7 +52,7 @@ def _validate_dev(op, args):
 QUEUES = ("priority", "normal")
 
 
-def submit(root, op, args=None, timeout=600, ttl=21600, note="", db=None, queue="normal"):
+def submit(root, op, args=None, timeout=3600, ttl=21600, note="", db=None, queue="normal"):
     """Queue a job for prod. queue="priority" runs it ahead of the normal queue (see ask_prod / set_queue).
     agent.update (also when retried) always goes to the priority queue."""
     if op == "agent.update":
@@ -99,7 +99,7 @@ def retry_job(root, job_id, overrides=None, note="", queue=None, db=None):
             args.pop(k, None)
         else:
             args[k] = v
-    new_id = submit(root, old["op"], args, timeout=old.get("timeout") or 600,
+    new_id = submit(root, old["op"], args, timeout=old.get("timeout") or 3600,
                     ttl=old.get("ttl_sec") or 21600,
                     note=note or "retry of %d%s" % (job_id, " with " + ", ".join(sorted(overrides)) if overrides else ""),
                     db=db, queue=queue or old.get("queue") or "normal")
@@ -168,7 +168,7 @@ def check_agent_layout(root):
 
 # ------------------------------------------------------- ping / status / queue (ping.json -> pong.json)
 
-def ask_prod(root, action, task_id=None, queue=None, timeout=10.0, poll=0.2, reason=None):
+def ask_prod(root, action, task_id=None, queue=None, timeout=300.0, poll=0.2, reason=None):
     """Ask the prod agent something through the single request file ping.json and wait for its answer in
     pong.json. action: ping | status (needs task_id) | promote | demote (need task_id) | set_queue.
 
@@ -203,24 +203,24 @@ def ask_prod(root, action, task_id=None, queue=None, timeout=10.0, poll=0.2, rea
         time.sleep(poll)
 
 
-def ping(root, timeout=10.0):
+def ping(root, timeout=300.0):
     """pong=True (plus what the agent is running and both queue lengths) when the prod agent is alive."""
     return ask_prod(root, "ping", timeout=timeout)
 
 
-def task_status(root, task_id, timeout=10.0):
+def task_status(root, task_id, timeout=300.0):
     """The prod agent's own view of a task: queue and position, running time, result code, schedule state."""
     return ask_prod(root, "status", task_id, timeout=timeout)
 
 
-def set_queue(root, task_id, queue, timeout=10.0):
+def set_queue(root, task_id, queue, timeout=300.0):
     """Promote a waiting task to the priority queue, or demote it back to the normal queue."""
     if queue not in QUEUES:
         raise ValueError("queue must be one of %s" % ", ".join(QUEUES))
     return ask_prod(root, "promote" if queue == "priority" else "demote", task_id, timeout=timeout)
 
 
-def stop_task(root, task_id, reason="", timeout=15.0):
+def stop_task(root, task_id, reason="", timeout=300.0):
     """Stop a task: kill it if it is running, cancel it if it is waiting (or waiting for approval).
 
     Two steps, both by DEV: (1) write jobs/<id>/stop.json in the task's incoming folder, so the queue will
@@ -534,7 +534,7 @@ def _add_op_args(p):
     p.add_argument("--args", dest="args_json", help="arguments as a JSON object")
     p.add_argument("-c", "--code", help="powershell.run: script text")
     p.add_argument("-f", "--file", help="powershell.run: script file")
-    p.add_argument("--timeout", type=int, default=600, help="max run time on prod (s)")
+    p.add_argument("--timeout", type=int, default=3600, help="max run time on prod (s)")
     p.add_argument("--note", default="", help="why; recorded in the prod audit log")
 
 
@@ -563,17 +563,17 @@ def main():
     sub.add_parser("status")
     p = sub.add_parser("ping", help="ask the prod agent for a pong (and what it is doing)")
     p.add_argument("--id", type=int, help="ask for the status of this task id instead")
-    p.add_argument("--timeout", type=float, default=10.0)
+    p.add_argument("--timeout", type=float, default=300.0)
     for qn, qh in (("promote", "move a waiting task to the priority queue"),
                    ("demote", "move a waiting task back to the normal queue")):
-        p = sub.add_parser(qn, help=qh); p.add_argument("id", type=int); p.add_argument("--timeout", type=float, default=10.0)
+        p = sub.add_parser(qn, help=qh); p.add_argument("id", type=int); p.add_argument("--timeout", type=float, default=300.0)
     p = sub.add_parser("retry", help="queue a job again from an earlier one, optionally changing args (e.g. --set force=true)")
     p.add_argument("id", type=int)
     p.add_argument("--set", dest="sets", action="append", default=[], metavar="KEY=VALUE",
                    help="override/add an arg (value parsed as JSON, else text); KEY=null drops it; repeatable")
     p.add_argument("--note", default=""); p.add_argument("--wait", type=float, default=300)
     p = sub.add_parser("stop", help="stop a running task (kill) or cancel a waiting one")
-    p.add_argument("id", type=int); p.add_argument("--reason", default=""); p.add_argument("--timeout", type=float, default=15.0)
+    p.add_argument("id", type=int); p.add_argument("--reason", default=""); p.add_argument("--timeout", type=float, default=300.0)
     sub.add_parser("agents", help="list the prod agents running on the shared folder (more than one = duplicates)")
     p = sub.add_parser("stop-agent", help="ask one prod agent instance to exit (see `agents`)")
     p.add_argument("instance")

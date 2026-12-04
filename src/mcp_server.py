@@ -121,7 +121,7 @@ TOOLS = [
                     "(default), a person on prod must review and approve it first; this returns "
                     "state=awaiting_approval and the job id. Prefer the read-only tools when possible.",
      "inputSchema": _schema({"script": {"type": "string"},
-                             "timeout_sec": {"type": "number", "description": "default 600"}}, ["script"])},
+                             "timeout_sec": {"type": "number", "description": "default 3600"}}, ["script"])},
     {"name": "prod_update",
      "description": "Update the PROD agent's code: builds a package from this repo's prod files, signs it with "
                     "TALKDISK_UPDATE_KEY and queues an agent.update job. Prod verifies the signature and file "
@@ -149,7 +149,7 @@ TOOLS = [
                     "running time, result code, or schedule state. No answer means the agent is down or stuck.",
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": "integer", "description": "task (job or schedule) id; omit for a plain ping"},
-         "timeout_sec": {"type": "number", "description": "default 10"}}}},
+         "timeout_sec": {"type": "number", "description": "default 300"}}}},
     {"name": "prod_queue",
      "description": "Promote a waiting task to the priority queue (queue=priority) or demote it back (queue=normal). "
                     "Only tasks still waiting can move; a running task is never interrupted. Priority tasks run "
@@ -201,7 +201,7 @@ TOOLS = [
          "count_succeeded_only": {"type": "boolean", "description": "only successful runs count toward max_runs"},
          "until": {"type": "string", "description": "ISO stop timestamp (no offset = UTC); replaces days"},
          "tz": {"type": "string", "enum": ["local", "utc"], "description": "default local (prod clock)"},
-         "timeout_sec": {"type": "integer", "minimum": 1, "description": "kill each run after this many seconds; the run then ends with status timeout (default 600)"},
+         "timeout_sec": {"type": "integer", "minimum": 1, "description": "kill each run after this many seconds; the run then ends with status timeout (default 3600)"},
          "note": _NOTE}, "required": ["cron", "op", "args"]}},
     {"name": "prod_schedule_list", "description": "List schedules with status, next run, last result.",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -243,7 +243,7 @@ TOOLS = [
          "args": {"type": "array", "items": {"type": "string"},
                   "description": "run: CLI words after `databricks`, without --profile"},
          "host": {"type": "string", "description": "login: https://adb-<id>.<n>.azuredatabricks.net"},
-         "timeout_sec": {"type": "number", "description": "default 120 (login 300), max 600"},
+         "timeout_sec": {"type": "number", "description": "default 300, max 3600"},
          "output_json": {"type": "boolean", "description": "run: append --output json (default true)"}},
          "required": ["action"]}},
     {"name": "dev_kv",
@@ -321,14 +321,14 @@ def call_tool(name, args):
         return _wait_for_job(root, int(args["id"]), min(float(args.get("wait", MAX_WAIT)), MAX_WAIT),
                              int(args["log_lines"]) if args.get("log_lines") else None)
     if name == "prod_ping":
-        timeout = float(args.get("timeout_sec") or 10)
+        timeout = float(args.get("timeout_sec") or 300)
         res = dc.task_status(root, int(args["id"]), timeout) if args.get("id") is not None else dc.ping(root, timeout)
         return _dump(res), not res.get("ok")
     if name == "prod_stop":
-        res = dc.stop_task(root, int(args["id"]), args.get("reason", ""), float(args.get("timeout_sec") or 15))
+        res = dc.stop_task(root, int(args["id"]), args.get("reason", ""), float(args.get("timeout_sec") or 300))
         return _dump(res), not res.get("ok")
     if name == "prod_queue":
-        res = dc.set_queue(root, int(args["id"]), args["queue"], float(args.get("timeout_sec") or 10))
+        res = dc.set_queue(root, int(args["id"]), args["queue"], float(args.get("timeout_sec") or 300))
         return _dump(res), not res.get("ok")
     if name == "prod_status":
         return _dump(dc.agent_status(root)), False
@@ -341,7 +341,7 @@ def call_tool(name, args):
     if name == "prod_schedule_add":
         sid = dc.schedule_add(root, args["cron"], args["op"], args.get("args") or {},
                               args.get("days", 7), args.get("tz", "local"),
-                              timeout=int(args.get("timeout_sec") or 600), note=args.get("note") or "mcp:schedule",
+                              timeout=int(args.get("timeout_sec") or 3600), note=args.get("note") or "mcp:schedule",
                               max_runs=args.get("max_runs", 0),
                               count_succeeded_only=bool(args.get("count_succeeded_only")),
                               until=args.get("until"))

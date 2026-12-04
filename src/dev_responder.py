@@ -107,7 +107,7 @@ def _pending(root):
 def _is_expired(req):
     try:
         age = (datetime.now(timezone.utc) - tc.parse_iso(req["created_at"])).total_seconds()
-        return age > float(req.get("timeout", 600)) + 30  # small grace for clock skew
+        return age > float(req.get("timeout", 3600)) + 30  # small grace for clock skew
     except (KeyError, ValueError):
         return False
 

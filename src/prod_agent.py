@@ -71,7 +71,7 @@ QUEUES = ("priority", "normal")
 NORMAL_AFTER = 5          # a waiting normal task runs after this many priority tasks since the last normal one
 PING_MAX_AGE_SEC = 600    # a request left in ping.json longer than this (e.g. from before a restart) is ignored
 MAX_OUTPUT_CHARS = 1_000_000
-DEFAULT_TIMEOUT = 600          # a running job is killed after this many seconds unless its own timeout says otherwise
+DEFAULT_TIMEOUT = 3600         # a running job is killed after this many seconds unless its own timeout says otherwise
 QUEUE_TIMEOUT = 6 * 3600      # a job still waiting in a queue after this long finishes as "timeout", never run
 
 load_dotenv()
@@ -181,7 +181,7 @@ def run_op(job, root, extra_env=None, outdir=None, control=None, default_timeout
 
     The operation appends progress lines to <outdir>/log.log while it runs (TALKDISK_LOG_FILE).
     `control` (RunControl) lets DEV stop it: the whole process tree is killed and status is "cancelled".
-    A job that runs longer than its timeout (job["timeout"], else default_timeout = 10 min) has its whole
+    A job that runs longer than its timeout (job["timeout"], else default_timeout = 60 min) has its whole
     process tree killed and finishes with status "timeout" (exit code 124)."""
     op, args = job.get("op"), job.get("args") or {}
     budget = talkdisk_ops.wait_seconds(op, args)
@@ -1051,18 +1051,12 @@ class Agent:
                 self._sched_write(sid, state)
                 log(self.root, "SCHED EXPIRED id=%s" % sid)
             return
-        if state.get("status") == "completed":
-            rearm = tc.id_file(self.sched_dir, sid, tc.REARM_FILE)
-            if not os.path.exists(rearm):
-                return
-            try:    # enabled again from the dashboard: a fresh max_runs window starts from the runs so far
-                os.remove(rearm)
+        if state.get("status") == "completed":     # run limit reached: no next run, never starts over
+            try:    # drop any stale rearm request from older dashboards
+                os.remove(tc.id_file(self.sched_dir, sid, tc.REARM_FILE))
             except OSError:
                 pass
-            state.update(status="active", count_base=state.get("run_count", 0),
-                         succ_base=state.get("succeeded_count", 0))
-            self._sched_write(sid, state)
-            log(self.root, "SCHED REARMED id=%s (completed schedule enabled again)" % sid)
+            return
         pause = self._sched_pause(sid)
         if pause is not None:
             if state.get("status") != "disabled" or state.get("disabled_until") != pause["until"]:
@@ -1409,7 +1403,7 @@ def main(argv=None):
     ap.add_argument("--approval-timeout", type=int, default=3600,
                     help="reject a waiting one-off job after this many seconds")
     ap.add_argument("--job-timeout", type=int, default=DEFAULT_TIMEOUT,
-                    help="kill a running job after this many seconds unless the job sets its own timeout (default 600)")
+                    help="kill a running job after this many seconds unless the job sets its own timeout (default 3600)")
     ap.add_argument("--queue-timeout", type=int, default=QUEUE_TIMEOUT,
                     help="a job waiting in a queue longer than this (or its own ttl_sec) finishes as timeout "
                          "without running (default 21600 = 6h)")
