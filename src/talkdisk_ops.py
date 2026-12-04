@@ -31,6 +31,7 @@ Guard rails, configured in the prod .env (same file as the SQL credentials):
     TALKDISK_BLOB_ACCOUNTS=mystorageacct,other     blob.* / delta.* only these accounts (* = any account)
     TALKDISK_BLOB_DEFAULT_ACCOUNT=mystorageacct    used when no url/account is given (optional; a single
                                                    entry in TALKDISK_BLOB_ACCOUNTS is the default otherwise)
+    TALKDISK_BLOB_DEFAULT_CONTAINER=mycontainer    used when no url/container is given (optional)
 blob.* / delta.* accept `url` (https://<account>.blob.core.windows.net/<container>/<blob>) instead of
 account/container/name; the account from the URL must still be in TALKDISK_BLOB_ACCOUNTS.
     TALKDISK_MAX_DOWNLOAD_MB=200                   cap for parquet downloads (default 200)
@@ -88,6 +89,15 @@ def progress(msg):
 
 class OpRejected(ValueError):
     """Unknown operation, bad arguments, or outside an allowlist."""
+
+
+class OpMissingInfo(OpRejected):
+    """A required value is missing and no default is configured: the caller (harness) should ask the user.
+    `missing` lists the argument names to ask for."""
+
+    def __init__(self, message, missing):
+        super().__init__(message)
+        self.missing = list(missing)
 
 
 class OpConfigError(RuntimeError):
@@ -388,30 +398,46 @@ def _expand_blob_url(op, args):
     return args
 
 
-def _resolve_blob_target(op, out, prod_config):
+def _resolve_blob_target(op, out, prod_config, sources=None):
     """After validation: account falls back to TALKDISK_BLOB_DEFAULT_ACCOUNT, else the only entry of
-    TALKDISK_BLOB_ACCOUNTS. Only prod has those variables, so on DEV a missing account is left for prod."""
+    TALKDISK_BLOB_ACCOUNTS; container falls back to TALKDISK_BLOB_DEFAULT_CONTAINER. Only prod has those
+    variables, so on DEV a missing account is left for prod. Every fallback used is recorded in `sources`
+    ({"account": "<where it came from>", ...}) so the job log can say which file is really accessed.
+    A value that is missing with no default raises OpMissingInfo (the harness should ask the user)."""
     if "account" not in out or not prod_config:
         return
+    sources = sources if sources is not None else {}
     if out.get("account") is None:
         default = (os.environ.get("TALKDISK_BLOB_DEFAULT_ACCOUNT") or "").strip()
+        src = "TALKDISK_BLOB_DEFAULT_ACCOUNT"
         allowed = _env_list("TALKDISK_BLOB_ACCOUNTS", r"[,;\s]+")
         if not default and len(allowed) == 1 and allowed[0] != "*":
-            default = allowed[0]
+            default, src = allowed[0], "the only account in TALKDISK_BLOB_ACCOUNTS"
         if not default:
-            raise OpRejected("%s: no storage account: pass url or account, or set TALKDISK_BLOB_DEFAULT_ACCOUNT "
-                             "(or list exactly one account in TALKDISK_BLOB_ACCOUNTS) in the prod .env" % op)
+            raise OpMissingInfo(
+                "%s: MISSING INFO - storage account not given, and no default is configured on prod "
+                "(TALKDISK_BLOB_DEFAULT_ACCOUNT unset, TALKDISK_BLOB_ACCOUNTS does not list exactly one account). "
+                "Ask the user for the storage account, or pass a url that includes it." % op, ["account"])
         out["account"] = _account(default)  # the default must pass the allowlist too
+        sources["account"] = src
     if out.get("container") is None:
-        raise OpRejected("%s: container is required (pass it, or use a url that includes it)" % op)
+        default = (os.environ.get("TALKDISK_BLOB_DEFAULT_CONTAINER") or "").strip()
+        if not default:
+            raise OpMissingInfo(
+                "%s: MISSING INFO - container not given, and no default is configured on prod "
+                "(TALKDISK_BLOB_DEFAULT_CONTAINER unset). Ask the user for the container, or pass a url that "
+                "includes it." % op, ["container"])
+        out["container"] = _container(default)
+        sources["container"] = "TALKDISK_BLOB_DEFAULT_CONTAINER"
 
 
-def validate_job(op, args, prod_config=True):
+def validate_job(op, args, prod_config=True, sources=None):
     """Return normalised args for `op`, or raise OpRejected / OpConfigError.
 
     prod_config=False (used on DEV): allowlists that only exist in the prod .env
     (TALKDISK_FILE_ROOTS, TALKDISK_BLOB_ACCOUNTS) are skipped; every other check
     still applies. PROD always validates with prod_config=True.
+    `sources`, if given, is filled with the defaults that were applied (see _resolve_blob_target).
     """
     spec = OPS.get(op)
     if spec is None:
@@ -440,7 +466,7 @@ def validate_job(op, args, prod_config=True):
             if prod_config:
                 raise
             out[name] = v  # allowlist lives on prod; prod re-checks
-    _resolve_blob_target(op, out, prod_config)
+    _resolve_blob_target(op, out, prod_config, sources)
     return out
 
 
@@ -952,7 +978,10 @@ def execute(op, args):
     except ScriptFailed as exc:
         return EXIT_RUNTIME, _jsonable(exc.payload)
     except OpRejected as exc:
-        return EXIT_REJECTED, {"error": "rejected", "message": str(exc)}
+        payload = {"error": "rejected", "message": str(exc)}
+        if isinstance(exc, OpMissingInfo):
+            payload.update(missing=exc.missing, ask_user=True)
+        return EXIT_REJECTED, payload
     except OpConfigError as exc:
         return EXIT_CONFIG, {"error": "config", "message": str(exc)}
     except Exception as exc:  # noqa: BLE001

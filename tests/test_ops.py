@@ -308,6 +308,7 @@ def test_blob_default_account_fallback(env, monkeypatch):
     monkeypatch.setenv("TALKDISK_BLOB_ACCOUNTS", "acct1,acct2")
     code, p = run("blob.head", container="raw", name="a.txt")
     assert code == ops.EXIT_REJECTED and "TALKDISK_BLOB_DEFAULT_ACCOUNT" in p["message"]
+    assert p["missing"] == ["account"] and p["ask_user"] and "MISSING INFO" in p["message"]
     monkeypatch.setenv("TALKDISK_BLOB_DEFAULT_ACCOUNT", "acct1")
     assert run("blob.head", container="raw", name="a.txt")[1]["lines"] == ["hello"]
     monkeypatch.setenv("TALKDISK_BLOB_DEFAULT_ACCOUNT", "evilacct")                # default must be allowlisted
@@ -315,7 +316,17 @@ def test_blob_default_account_fallback(env, monkeypatch):
     monkeypatch.delenv("TALKDISK_BLOB_DEFAULT_ACCOUNT")
     assert run("blob.head", account="acct2", container="raw", name="a.txt")[0] != ops.EXIT_REJECTED  # explicit still wins
     code, p = run("blob.head", account="acct1", name="a.txt")
-    assert code == ops.EXIT_REJECTED and "container" in p["message"]
+    assert code == ops.EXIT_REJECTED and "TALKDISK_BLOB_DEFAULT_CONTAINER" in p["message"]
+    assert p["missing"] == ["container"] and p["ask_user"]
+    src = {}
+    monkeypatch.setenv("TALKDISK_BLOB_DEFAULT_CONTAINER", "raw")
+    ops.validate_job("blob.head", {"account": "acct1", "name": "a.txt"}, sources=src)
+    assert src == {"container": "TALKDISK_BLOB_DEFAULT_CONTAINER"}
+    monkeypatch.delenv("TALKDISK_BLOB_DEFAULT_CONTAINER")
+    monkeypatch.setenv("TALKDISK_BLOB_DEFAULT_CONTAINER", "raw")                   # default container
+    assert run("blob.head", account="acct1", name="a.txt")[1]["lines"] == ["hello"]
+    monkeypatch.setenv("TALKDISK_BLOB_DEFAULT_CONTAINER", "Bad_Name")              # must be a valid name
+    assert run("blob.head", account="acct1", name="a.txt")[0] == ops.EXIT_REJECTED
 
 
 def test_dev_validation_leaves_account_default_to_prod(env, monkeypatch):

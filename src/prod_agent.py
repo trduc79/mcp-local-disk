@@ -191,7 +191,8 @@ def run_op(job, root, extra_env=None, outdir=None, control=None, default_timeout
     result = {"op": op, "status": "error", "exit_code": None}
     if outdir:
         extra_env = dict(extra_env or {}, TALKDISK_LOG_FILE=os.path.join(outdir, tc.LOG_FILE))
-        tc.log_line(outdir, "RUN op=%s %s" % (op, describe(op, args)))
+        fallback = "".join(" (%s from default: %s)" % kv for kv in sorted((job.get("_defaults") or {}).items()))
+        tc.log_line(outdir, "RUN op=%s %s%s" % (op, describe(op, args), fallback))
     if control is not None and control.event.is_set():
         result.update(status="cancelled", error={"message": _stopped_message(control, False)})
     else:
@@ -352,8 +353,13 @@ class Agent:
         if not self.allowed(op):
             return {"status": "rejected", "error": {"message": "operation %r not allowed on this agent "
                                                                "(--allow %s)" % (op, ",".join(self.allow))}}
+        sources = {}
         try:
-            job["args"] = talkdisk_ops.validate_job(op, job.get("args"))
+            job["args"] = talkdisk_ops.validate_job(op, job.get("args"), sources=sources)
+            if sources:
+                job["_defaults"] = sources  # only for the RUN log line
+        except talkdisk_ops.OpMissingInfo as exc:
+            return {"status": "rejected", "error": {"message": str(exc), "missing": exc.missing, "ask_user": True}}
         except talkdisk_ops.OpRejected as exc:
             return {"status": "rejected", "error": {"message": str(exc)}}
         except talkdisk_ops.OpConfigError as exc:
