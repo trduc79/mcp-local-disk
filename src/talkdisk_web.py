@@ -818,16 +818,19 @@ def schedule_remove(root, sid):
     return tc.remove_schedule(root, sid)
 
 
-def _post_allowed(handler):
-    """Host allowed, Origin (when sent) is this very server, token matches."""
+def _post_denied(handler):
+    """None when the POST is allowed; otherwise why not: host allowed, Origin (when sent) is this very server,
+    token matches (the token is new on every server start, so a page left open across a restart is refused)."""
     srv = handler.server
     host_hdr = handler.headers.get("Host") or ""
     if not srv.bind_all and re.sub(r":\d+$", "", host_hdr) not in ALLOWED_HOSTS:
-        return False
+        return "host not allowed"
     origin = handler.headers.get("Origin")
     if origin is not None and origin != "http://%s" % host_hdr:
-        return False
-    return secrets.compare_digest(handler.headers.get("X-Talkdisk-Token") or "", srv.token)
+        return "origin mismatch"
+    if not secrets.compare_digest(handler.headers.get("X-Talkdisk-Token") or "", srv.token):
+        return "page expired (server restarted): reload the page and try again"
+    return None
 
 
 def _do_post(self):
@@ -844,8 +847,9 @@ def _do_post(self):
         if s.role in ("dev", "prod") else ()
     if url.path not in allowed:
         return self._json({"error": "not implemented"}, 501)
-    if not _post_allowed(self):
-        return self._json({"error": "forbidden"}, 403)
+    denied = _post_denied(self)
+    if denied:
+        return self._json({"error": "forbidden: " + denied}, 403)
     try:
         body = json.loads(raw or b"{}")
         if not isinstance(body, dict):
