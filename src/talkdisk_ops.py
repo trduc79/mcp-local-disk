@@ -53,6 +53,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -66,6 +67,7 @@ MAX_LINES = 100
 MAX_ROWS = 100
 MAX_ITEMS = 5000
 MAX_WAIT_SEC = 3600
+MAX_LOGGED_SCRIPT_LINES = 2000   # PowerShell output lines copied to the live log
 DEFAULT_READ_BYTES = 1_000_000
 MAX_READ_BYTES = 5_000_000
 
@@ -867,15 +869,40 @@ def op_powershell_run(a):
         with open(path, "w", encoding="utf-8-sig") as fh:
             fh.write(a["script"])
         t0 = time.time()
+        proc = subprocess.Popen([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                 "-File", path], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+        chunks = {"stdout": [], "stderr": []}
+        logged = [0]
+
+        def pump(stream, name):
+            # copy each line to the job's live log (what the Log view shows) and keep it for the result
+            for line in stream:
+                chunks[name].append(line)
+                logged[0] += 1
+                if logged[0] <= MAX_LOGGED_SCRIPT_LINES:
+                    progress("[ps %s] %s" % (name, line.rstrip("\r\n")))
+                elif logged[0] == MAX_LOGGED_SCRIPT_LINES + 1:
+                    progress("[ps] more than %d output lines: the rest is only in the result" % MAX_LOGGED_SCRIPT_LINES)
+
+        threads = [threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True),
+                   threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)]
+        for t in threads:
+            t.start()
         try:
-            proc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                                   "-File", path], cwd=d, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=a["timeout_sec"],
-                                  stdin=subprocess.DEVNULL)
+            proc.wait(timeout=a["timeout_sec"])
         except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            for t in threads:
+                t.join(5)
             raise OpRuntimeError("script killed after %ss" % a["timeout_sec"]) from None
+        for t in threads:
+            t.join()
+        progress("powershell exit=%s in %.1fs" % (proc.returncode, time.time() - t0))
+    out_text, err_text = "".join(chunks["stdout"]), "".join(chunks["stderr"])
     payload = {"exit_code": proc.returncode, "duration_sec": round(time.time() - t0, 3),
-               "stdout": proc.stdout[-900_000:], "stderr": proc.stderr[-50_000:]}
+               "stdout": out_text[-900_000:], "stderr": err_text[-50_000:]}
     if proc.returncode != 0:
         raise ScriptFailed(payload)
     return payload
