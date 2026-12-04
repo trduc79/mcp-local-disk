@@ -166,10 +166,20 @@ def test_web_agents_tab_and_guarded_stop(env, serve):
     assert "stopAgent" in get(dev + "/")[1]
 
 
-def test_heartbeat_is_a_new_file_per_tick_and_dev_reads_the_highest_id(env):
+def test_heartbeat_is_throttled_to_every_20_seconds(env):
+    a = make_agent(env)
+    for _ in range(5):                       # five 1 s ticks inside the 20 s window: one heartbeat
+        a.background_tick()
+    assert len(tc.heartbeat_ids(env.root)) == 1
+    a._hb_last -= 21                         # 21 s later the next one is written
+    a.background_tick()
+    assert len(tc.heartbeat_ids(env.root)) == 2
+
+
+def test_heartbeat_is_a_new_file_per_beat_and_dev_reads_the_highest_id(env):
     a = make_agent(env)
     for _ in range(3):
-        a.background_tick()
+        a.heartbeat(force=True)
     assert tc.heartbeat_ids(env.root)[-3:] == [n for n in range(tc.heartbeat_ids(env.root)[-1] - 2,
                                                                 tc.heartbeat_ids(env.root)[-1] + 1)]
     assert len(tc.heartbeat_ids(env.root)) == 3
@@ -182,7 +192,7 @@ def test_heartbeat_is_a_new_file_per_tick_and_dev_reads_the_highest_id(env):
 def test_dev_deletes_heartbeats_older_than_five_minutes_but_keeps_the_newest(env):
     a = make_agent(env)
     for _ in range(4):
-        a.background_tick()
+        a.heartbeat(force=True)
     ids = tc.heartbeat_ids(env.root)
     old = time.time() - 400
     for i in ids:                            # everything looks 6+ minutes old

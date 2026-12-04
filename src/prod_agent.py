@@ -72,6 +72,7 @@ NORMAL_AFTER = 5          # a waiting normal task runs after this many priority 
 PING_MAX_AGE_SEC = 600    # a request left in ping.json longer than this (e.g. from before a restart) is ignored
 MAX_OUTPUT_CHARS = 1_000_000
 DEFAULT_TIMEOUT = 3600         # a running job is killed after this many seconds unless its own timeout says otherwise
+HEARTBEAT_SEC = 20             # the agent writes a heartbeat this often; DEV treats it as down after 60 s (TALKDISK_AGENT_FRESH_SEC)
 QUEUE_TIMEOUT = 6 * 3600      # a job still waiting in a queue after this long finishes as "timeout", never run
 
 load_dotenv()
@@ -333,6 +334,7 @@ class Agent:
         self.instance = uuid.uuid4().hex[:8]  # names this process in agents/<instance>.json (see `agents`)
         self.started_at = tc.utcnow_iso()
         self._hb_id = None
+        self._hb_last = None            # monotonic time of the last heartbeat written
         self.stop_mode = None           # "graceful" | "now" once an operator asked this agent to exit
         self._stop_at = None            # monotonic time the stop request was first seen
 
@@ -574,7 +576,16 @@ class Agent:
         except (FileNotFoundError, ValueError, OSError):
             return None
 
-    def heartbeat(self):
+    def heartbeat(self, force=False):
+        """Write a heartbeat every HEARTBEAT_SEC (env TALKDISK_HEARTBEAT_SEC); calls in between do nothing.
+        The background thread ticks every second, so this is what sets the real rate."""
+        try:
+            every = float(os.environ.get("TALKDISK_HEARTBEAT_SEC") or HEARTBEAT_SEC)
+        except ValueError:
+            every = HEARTBEAT_SEC
+        if not force and self._hb_last is not None and time.monotonic() - self._hb_last < every:
+            return
+        self._hb_last = time.monotonic()
         now = tc.utcnow_iso()
         if self._hb_id is None:      # continue after the highest id on disk (DEV may have cleaned the rest)
             ids = tc.heartbeat_ids(self.root)
@@ -583,6 +594,7 @@ class Agent:
         try:
             tc.write_heartbeat(self.root, self._hb_id, "%s %s layout=%d instance=%s pid=%d\n" % (
                 now, socket.gethostname(), tc.LAYOUT_VERSION, self.instance, os.getpid()))
+            log(self.root, "HEARTBEAT written id=%d instance=%s (next in %ss)" % (self._hb_id, self.instance, every))
         except OSError as e:
             log(self.root, "HEARTBEAT write failed (will try the next id): %s" % e)
         self.register(now)
@@ -1432,7 +1444,7 @@ def main(argv=None):
     _AGENT = agent
     agent.recover()
     if not a.once:
-        agent.heartbeat()   # first beat before the snapshot thread's first pass, so the dashboard never starts 'down'
+        agent.heartbeat(force=True)   # first beat before the snapshot thread's first pass, so the dashboard never starts 'down'
         threading.Thread(target=_background_loop, args=(agent,), daemon=True, name="talkdisk-ping").start()
         threading.Thread(target=talkdisk_web.snapshot_loop, args=(root,), daemon=True, name="talkdisk-snapshot").start()
     while True:
