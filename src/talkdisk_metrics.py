@@ -301,6 +301,15 @@ def history(db_path=None, limit=20, op=None, job_id=None):
         for r in con.execute(q, params):
             d = dict(r)
             d["op"] = d.pop("kind")
+            if d.get("entry_type") == "schedule" and d.get("status") is None:
+                # A schedule has no result of its own: show its latest run (status, duration, error) and run count.
+                last = con.execute("SELECT status, run_sec, error, result_rows, finished_at FROM schedule_runs "
+                                   "WHERE schedule_id=? ORDER BY scheduled_minute DESC LIMIT 1",
+                                   (d["id"],)).fetchone()
+                n = con.execute("SELECT COUNT(*) FROM schedule_runs WHERE schedule_id=?", (d["id"],)).fetchone()[0]
+                d["runs"] = n
+                if last:
+                    d["status"], d["run_sec"], d["error"], d["result_rows"], d["finished_at"] = last
             if d.get("args_json") and len(d["args_json"]) > 500 and job_id is None:
                 d["args_json"] = d["args_json"][:500] + "...(truncated; use --id for the full row)"
             out.append({k: v for k, v in d.items() if v is not None})

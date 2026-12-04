@@ -50,7 +50,8 @@ def test_bundle_contains_code_wheels_and_installer(tmp_path):
                   "SHA256SUMS.txt", "wheels/requirements.txt",
                   "wheels/pyarrow-26.0.1-cp312-cp312-win_amd64.whl", "wheels/pyodbc-5.5.0-cp312-cp312-win_amd64.whl"):
             assert top + n in names, n
-        assert not any(n.endswith((".env", "dev_client.py", "mcp_server.py")) for n in names)
+        assert not any(n.endswith(".env") for n in names)
+        assert top + "src/dev_client.py" in names     # every non-ignored workspace file ships
         install = z.read(top + "install.cmd").decode()
         assert "--no-index --find-links wheels" in install and "(3,12)" in install and "\r\n" in install
         sums = dict(reversed(line.split("  ", 1)) for line in z.read(top + "SHA256SUMS.txt").decode().splitlines())

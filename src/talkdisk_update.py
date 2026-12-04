@@ -8,7 +8,7 @@ DEV builds a package, PROD verifies its signature and deploys it, then the agent
 The package is a zip with
     manifest.json   {"format", "created_at", "agent_version", "layout", "files": {name: sha256}}
     manifest.sig    hex HMAC-SHA256 of the exact bytes of manifest.json
-    <the files listed in the manifest, at the top level>
+    <the files listed in the manifest, at their project-relative paths, e.g. src/prod_agent.py, scripts/x.cmd>
 
 Signing key: TALKDISK_UPDATE_KEY (at least 32 characters) in the .env of BOTH machines. Generate one with
     python -c "import secrets; print(secrets.token_hex(32))"
@@ -17,12 +17,14 @@ the shared folder, git and the chat. Without a valid signature nothing is deploy
 
 PROD refuses, before touching any file:
     * a bad or missing signature (constant-time compare), or a manifest that is not valid JSON
-    * a file that is not in PACKAGE_FILES, a path with a folder part, a size over MAX_FILE_BYTES
+    * an unsafe path (absolute, "..", backslash), .env, *.db, start_prod_agent.cmd, .git/.venv/.claude/..., a size over MAX_FILE_BYTES
     * a file whose hash differs from the manifest, or a manifest that lists fewer/other files than the zip
     * a package older than the one installed (replay of an old signed package), unless force
     * Python files that do not compile
 Then it deploys, runs `uv sync` when pyproject.toml / uv.lock changed, and tells the agent to restart.
+The package holds every file of the workspace that git does not ignore (src/, scripts/, tests/, docs/, ...).
 Layout on both machines: <project>/src/*.py (code), <project>/pyproject.toml + uv.lock (dependencies), <project>/.env.
+Files deleted on DEV are not deleted on PROD.
 start_prod_agent.cmd is deliberately NOT part of the package: cmd.exe reads a running .cmd file as it goes,
 so replacing it under a running loop can break the loop. Change the launcher by hand.
 """
@@ -47,25 +49,63 @@ MIN_KEY_LEN = 32
 UV_ARGS_ENV = "TALKDISK_UV_SYNC_ARGS"
 DEFAULT_UV_ARGS = "--frozen --extra data --extra sql"
 UPDATES = "updates"
-FORMAT = 1
+FORMAT = 2   # 2: file names are project-relative paths (src/x.py), any non-ignored workspace file
 MANIFEST, SIGNATURE = "manifest.json", "manifest.sig"
 INSTALLED = ".talkdisk_installed.json"      # next to the code on prod: what is installed, and when it was built
 MAX_FILE_BYTES = 5_000_000
 MAX_PACKAGE_BYTES = 30_000_000
 RESTART_EXIT_CODE = 75                       # prod_agent exits with this; start_prod_agent.cmd relaunches it
 DEPS_FILES = ("pyproject.toml", "uv.lock")
-# The only files a package may carry (code + dependency files). Everything else is rejected.
-PACKAGE_FILES = (
-    "BUILD_VERSION", "prod_agent.py", "talkdisk_common.py", "talkdisk_cron.py", "talkdisk_metrics.py", "talkdisk_ops.py",
-    "talkdisk_prod.py", "talkdisk_sql.py", "talkdisk_update.py", "talkdisk_version.py", "talkdisk_web.py",
-    "pyproject.toml", "uv.lock",
-)
+# A package carries every file of the workspace that git does not ignore (src/, scripts/, tests/, docs/, ...),
+# named by its project-relative path with forward slashes. NEVER shipped, and refused by PROD even when signed:
+NEVER_SHIP_NAMES = ("start_prod_agent.cmd",)             # a running .cmd is read as it goes: change it by hand
+NEVER_SHIP_PREFIXES = (".git/", ".venv/", ".talkdisk/", ".claude/", ".vscode/", "__pycache__/", "bundles/", "updates/")
+NEVER_SHIP_FILES = (".mcp.json", INSTALLED)              # dev-local editor/MCP config, prod's own install record
+REQUIRED_FILES = ("src/prod_agent.py", "src/talkdisk_ops.py", "src/talkdisk_common.py", "src/talkdisk_update.py")
+_FALLBACK_SKIP_DIRS = {".git", ".venv", "__pycache__", ".talkdisk", "build", "dist", "wheels", "bundles", "updates"}
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.zip$")
 
 
 def target(project_dir, name):
-    """Where a package file lives: dependency files in the project folder, code in <project>/src."""
-    return os.path.join(project_dir, name if name in DEPS_FILES else "src/" + name)
+    """Where a package file lives: its project-relative path under project_dir."""
+    return os.path.join(project_dir, *name.split("/"))
+
+
+def shippable(name):
+    """True when `name` (project-relative, forward slashes) may be in a package. PROD enforces this too."""
+    if not isinstance(name, str) or not name or len(name) > 300 or "\\" in name or name.startswith("/"):
+        return False
+    parts = name.split("/")
+    if any(p in ("", ".", "..") or ":" in p for p in parts):
+        return False
+    base = parts[-1]
+    if name in NEVER_SHIP_NAMES or name in NEVER_SHIP_FILES or base == ".env" or base.endswith(".db") \
+            or base.endswith((".pyc", ".pyo")):
+        return False
+    return not any(name.startswith(pre) or ("/" + pre) in "/" + name for pre in NEVER_SHIP_PREFIXES)
+
+
+def _listed_files(project_dir):
+    """Project-relative names of the files to ship: git's tracked + untracked-but-not-ignored files; for a folder
+    that is not a git checkout (tests), every file except the usual generated/secret ones."""
+    names = None
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=project_dir, capture_output=True,
+                             text=True, timeout=20, stdin=subprocess.DEVNULL)
+        if top.returncode == 0 and os.path.realpath(top.stdout.strip()) == os.path.realpath(project_dir):
+            out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                                 cwd=project_dir, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+            if out.returncode == 0:
+                names = [n for n in out.stdout.decode("utf-8", "surrogateescape").split("\0") if n]
+    except (OSError, subprocess.SubprocessError):
+        names = None
+    if names is None:
+        names = []
+        for dp, dirs, fnames in os.walk(project_dir):
+            dirs[:] = [d for d in dirs if d not in _FALLBACK_SKIP_DIRS and not d.endswith(".egg-info")]
+            for f in fnames:
+                names.append(os.path.relpath(os.path.join(dp, f), project_dir).replace(os.sep, "/"))
+    return sorted({n for n in names if shippable(n) and os.path.isfile(target(project_dir, n))})
 
 
 class UpdateError(Exception):
@@ -115,25 +155,25 @@ def _agent_version(project_dir):
 # ------------------------------------------------------------------ DEV: build
 
 def build(project_dir, out_dir, key=None, created_at=None):
-    """Zip PACKAGE_FILES found in project_dir (code in src/, dependency files at the top), sign them, write <out_dir>/talkdisk-<version>-<hash12>.zip.
+    """Zip every non-gitignored file of project_dir (src/, scripts/, ...), sign them, write <out_dir>/talkdisk-<version>-<hash12>.zip.
     Returns {path, name, sha256, files, ...}."""
     key = key or load_key()
     files = {}
-    for name in PACKAGE_FILES:
-        path = target(project_dir, name)
-        if not os.path.isfile(path):
-            if name in ("prod_agent.py", "talkdisk_ops.py", "talkdisk_common.py"):
-                raise UpdateError("required file %s is missing in %s" % (name, project_dir))
-            continue
-        with open(path, "rb") as fh:
+    for name in _listed_files(project_dir):
+        with open(target(project_dir, name), "rb") as fh:
             data = fh.read()
         if len(data) > MAX_FILE_BYTES:
             raise UpdateError("%s is larger than %d bytes" % (name, MAX_FILE_BYTES))
         files[name] = data
+    for name in REQUIRED_FILES:
+        if name not in files:
+            raise UpdateError("required file %s is missing in %s" % (name, project_dir))
+    if sum(len(d) for d in files.values()) > MAX_PACKAGE_BYTES:
+        raise UpdateError("package would be larger than %d bytes" % MAX_PACKAGE_BYTES)
     version = _agent_version(project_dir)
     if version == talkdisk_version.UNKNOWN:
         raise UpdateError("cannot determine the git hash of %s (not a git checkout?)" % project_dir)
-    files[talkdisk_version.STAMP] = version.encode("utf-8")
+    files["src/" + talkdisk_version.STAMP] = version.encode("utf-8")
     layout = tc.LAYOUT_VERSION
     manifest = {"format": FORMAT, "created_at": created_at or tc.utcnow_iso(),
                 "agent_version": version, "layout": layout,
@@ -198,8 +238,8 @@ def read_verified(zip_path, key=None, expected_sha256=None):
             raise UpdateError("files in the zip that the signed manifest does not list: %s" % ", ".join(sorted(extra)))
         files = {}
         for name, want_hash in listed.items():
-            if name not in PACKAGE_FILES:
-                raise UpdateError("%r is not an updatable file (allowed: %s)" % (name, ", ".join(PACKAGE_FILES)))
+            if not shippable(name):
+                raise UpdateError("%r is not an updatable file (unsafe path or a file that is never deployed)" % name)
             if name not in names:
                 raise UpdateError("manifest lists %s but the zip does not contain it" % name)
             if z.getinfo(name).file_size > MAX_FILE_BYTES:
@@ -208,7 +248,7 @@ def read_verified(zip_path, key=None, expected_sha256=None):
             if not hmac.compare_digest(_sha256(data), str(want_hash)):
                 raise UpdateError("%s does not match its hash in the manifest" % name)
             files[name] = data
-    for required in ("prod_agent.py", "talkdisk_ops.py", "talkdisk_common.py", "talkdisk_update.py"):
+    for required in REQUIRED_FILES:
         if required not in files:
             raise UpdateError("package does not contain %s" % required)
     return manifest, files
@@ -272,7 +312,7 @@ def deploy(zip_path, project_dir, key=None, expected_sha256=None, force=False, s
     agent to exit with RESTART_EXIT_CODE once it has written the job result.
 
     Order: verify everything, compile in memory, then (only if dependencies changed) swap pyproject/uv.lock and
-    run `uv sync` - restoring those two files if it fails - and only then replace the .py files. A failure
+    run `uv sync` - restoring those two files if it fails - and only then replace the other files. A failure
     before the last step leaves the running code exactly as it was."""
     say = say or (lambda m: None)
     manifest, files = read_verified(zip_path, key, expected_sha256)

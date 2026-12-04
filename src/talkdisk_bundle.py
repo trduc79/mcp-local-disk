@@ -40,7 +40,6 @@ PLATFORMS = {"win_amd64": "windows", "manylinux2014_x86_64": "x86_64-manylinux20
 PIP_PLATFORMS = {"win_amd64": ("win_amd64",),
                  "manylinux2014_x86_64": ("manylinux_2_17_x86_64", "manylinux2014_x86_64"),
                  "manylinux_2_28_x86_64": ("manylinux_2_28_x86_64", "manylinux_2_17_x86_64", "manylinux2014_x86_64")}
-EXTRA_CODE = ("cleanup.py",)
 EXTRA_TOP = ("start_prod_agent.cmd", ".env.example")
 _PY = re.compile(r"^3\.\d{1,2}$")
 
@@ -136,10 +135,8 @@ def build_bundle(project_dir, out_dir, python_version="3.12", platform="win_amd6
         built = tc.utcnow_iso()
         top = "talkdisk-agent"
         files = {}   # path inside the zip (under top/) -> source path or bytes
-        for name in tu.PACKAGE_FILES + EXTRA_CODE:
-            src = tu.target(project_dir, name)
-            if os.path.isfile(src):
-                files[("src/" + name) if name not in tu.DEPS_FILES else name] = src
+        for name in tu._listed_files(project_dir):
+            files[name] = tu.target(project_dir, name)
         for name in EXTRA_TOP:
             if os.path.isfile(os.path.join(project_dir, name)):
                 files[name] = os.path.join(project_dir, name)

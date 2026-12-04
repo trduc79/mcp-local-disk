@@ -24,10 +24,11 @@ def make_src(tmp_path, version="9.9.9", extra=None):
     """A project folder like DEV's: code in src/, dependency files at the top."""
     proj = tmp_path / "proj"
     (proj / "src").mkdir(parents=True, exist_ok=True)
-    for n in tu.PACKAGE_FILES:
-        origin = os.path.join(REPO if n in tu.DEPS_FILES else SRC, n)
-        if os.path.exists(origin):
-            shutil.copy(origin, tu.target(str(proj), n))
+    for n in os.listdir(SRC):
+        if n.endswith(".py"):
+            shutil.copy(os.path.join(SRC, n), proj / "src" / n)
+    for n in tu.DEPS_FILES:
+        shutil.copy(os.path.join(REPO, n), proj / n)
     (proj / "src" / "BUILD_VERSION").write_text(version)   # stands in for the git hash (tmp folder is no repo)
     for n, text in (extra or {}).items():
         open(tu.target(str(proj), n), "w").write(text)
@@ -72,7 +73,7 @@ def test_build_deploy_roundtrip(tmp_path, key):
     prod = make_prod(tmp_path)
     out = tu.deploy(pkg["path"], str(prod), expected_sha256=pkg["sha256"])
     assert out["restart"] is True and out["agent_version"] == "9.9.9" and out["uv_sync"]["exit_code"] == 0
-    assert "prod_agent.py" in out["files_replaced"] and "talkdisk_ops.py" in out["files_replaced"]
+    assert "src/prod_agent.py" in out["files_replaced"] and "src/talkdisk_ops.py" in out["files_replaced"]
     assert (prod / "src" / "BUILD_VERSION").read_text() == "9.9.9"
     assert tu.installed_info(str(prod))["agent_version"] == "9.9.9"
     # same package again: nothing to replace
@@ -107,7 +108,7 @@ def test_unsigned_and_wrongly_signed_packages_are_refused(tmp_path, key, monkeyp
 def test_modified_file_or_manifest_is_refused(tmp_path, key):
     prod = make_prod(tmp_path)
     pkg = tu.build(str(make_src(tmp_path)), str(tmp_path / "updates"))
-    tamper(pkg["path"], "talkdisk_ops.py", b"import os\nos.system('calc')\n")
+    tamper(pkg["path"], "src/talkdisk_ops.py", b"import os\nos.system('calc')\n")
     with pytest.raises(tu.UpdateError, match="does not match its hash"):
         tu.deploy(pkg["path"], str(prod))
     pkg = tu.build(str(make_src(tmp_path)), str(tmp_path / "updates2"))
@@ -293,3 +294,24 @@ def test_version_is_ten_char_git_hash():
     import talkdisk_version
     full = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip()
     assert talkdisk_version.git_hash(REPO) == full[:10] and len(full[:10]) == 10
+
+
+def test_package_has_every_non_ignored_file_and_prod_refuses_unsafe_names(tmp_path, key):
+    import subprocess
+    src = make_src(tmp_path)
+    (src / "scripts").mkdir()
+    (src / "scripts" / "run.sh").write_text("echo hi\n")
+    (src / "start_prod_agent.cmd").write_text("@echo off\n")
+    (src / ".env").write_text("SECRET=1\n")
+    (src / ".gitignore").write_text("ignored.txt\n.env\n")
+    (src / "ignored.txt").write_text("x")
+    subprocess.run(["git", "init", "-q"], cwd=src, check=True)
+    pkg = tu.build(str(src), str(tmp_path / "updates"))
+    assert "scripts/run.sh" in pkg["files"] and "src/prod_agent.py" in pkg["files"] and ".gitignore" in pkg["files"]
+    for n in ("ignored.txt", ".env", "start_prod_agent.cmd"):
+        assert n not in pkg["files"]
+    for bad in ("../x", "/etc/x", "a\\b", ".env", "src/../x", ".venv/x", "start_prod_agent.cmd", "x.db"):
+        assert not tu.shippable(bad), bad
+    prod = make_prod(tmp_path)
+    out = tu.deploy(pkg["path"], str(prod))
+    assert (prod / "scripts" / "run.sh").read_text() == "echo hi\n" and out["updated"]
