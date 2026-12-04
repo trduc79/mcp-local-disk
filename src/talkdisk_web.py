@@ -374,6 +374,21 @@ def read_snapshot(max_age=SNAPSHOT_MAX_AGE):
     return snap
 
 
+def dismiss_agent_error(root):
+    """Clear the 'Last agent error' banner: the record is renamed to agent.last_error.dismissed.json (kept for
+    audit, overwritten by the next dismissal). A new error makes the agent write agent.last_error.json again."""
+    src = os.path.join(root, "agent.last_error.json")
+    try:
+        os.replace(src, os.path.join(root, "agent.last_error.dismissed.json"))
+    except FileNotFoundError:
+        pass
+    path = os.path.join(local_dir(), SNAPSHOT_FILE)      # PROD reads the local snapshot: clear it there too
+    snap = _read_json(path)
+    if snap:
+        snap["last_error"] = None
+        tc.write_json_atomic(path, snap)
+
+
 def refresh_snapshot_schedules(root):
     """After a schedule change from the PROD dashboard: re-read the schedules into the local snapshot now, so the
     tab shows the change at once instead of up to one snapshot interval later (DEV reads the share live)."""
@@ -744,8 +759,8 @@ def _do_post(self):
     except ValueError:
         n = 0
     raw = self.rfile.read(min(n, 10_000))
-    allowed = {"dev": ("/api/update", "/api/stop_agent", "/api/schedule_pause", "/api/schedule_delete", "/api/schedule_restore",
-                      "/api/schedule_stop", "/api/schedule_retry", "/api/job_stop", "/api/job_rerun"), "prod": ("/api/approve", "/api/reject", "/api/schedule_pause", "/api/schedule_delete", "/api/schedule_restore",
+    allowed = {"dev": ("/api/update", "/api/stop_agent", "/api/schedule_pause", "/api/schedule_delete", "/api/schedule_restore", "/api/dismiss_error",
+                      "/api/schedule_stop", "/api/schedule_retry", "/api/job_stop", "/api/job_rerun"), "prod": ("/api/approve", "/api/reject", "/api/schedule_pause", "/api/schedule_delete", "/api/schedule_restore", "/api/dismiss_error",
                        "/api/schedule_stop", "/api/schedule_retry", "/api/job_stop")}[s.role] \
         if s.role in ("dev", "prod") else ()
     if url.path not in allowed:
@@ -801,6 +816,12 @@ def _do_post(self):
             return self._json({"error": str(exc)}, 409)
         except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    if url.path == "/api/dismiss_error":
+        try:
+            dismiss_agent_error(s.root)
+            return self._json({"ok": True})
         except OSError as exc:
             return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
     if url.path == "/api/schedule_restore":
@@ -948,6 +969,7 @@ dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0}dt{c
 #drawer{position:fixed;top:0;right:0;width:min(var(--dw,640px),100%);height:100%;background:var(--card);border-left:1px solid var(--line);padding:18px;overflow:auto;transform:translateX(100%);transition:.15s;z-index:5}
 #grip{display:none;position:fixed;top:0;bottom:0;right:calc(min(var(--dw,640px),100%) - 4px);width:8px;cursor:col-resize;z-index:6;touch-action:none}#grip:hover,#grip.drag{background:var(--acc);opacity:.45}#drawer.open+#grip{display:block}body.dragging{user-select:none;cursor:col-resize}
 #drawer.open{transform:none;box-shadow:-8px 0 30px rgba(0,0,0,.2)}#drawer a{color:var(--acc)}#drawer .acts{display:flex;gap:8px;margin:8px 0}#drawer .x{float:right;position:sticky;top:0;z-index:2;cursor:pointer;background:var(--card);border:0;color:var(--mut);font-size:24px;line-height:1;padding:2px 8px}
+.mbk{position:fixed;inset:0;background:rgba(8,12,18,.55);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;z-index:20;animation:mfade .12s ease-out}.mbx{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;box-shadow:0 18px 50px rgba(0,0,0,.45);width:min(440px,calc(100% - 32px));padding:20px 22px;animation:mpop .14s ease-out}.mbx h3{margin:0 0 8px;font-size:16px}.mbx p{margin:0 0 18px;color:var(--mut);line-height:1.5;white-space:pre-wrap}.mbx .mact{display:flex;justify-content:flex-end;gap:10px}.mbx.bad h3{color:var(--bad)}@keyframes mfade{from{opacity:0}}@keyframes mpop{from{opacity:0;transform:translateY(8px) scale(.97)}}
 </style></head><body>
 <header><h1>talkdisk</h1><span class="role">__ROLE__</span><nav id="nav"></nav><span class="sp"></span>
 <span class="mut" id="stamp"></span><label class="mut"><input type="checkbox" id="auto" checked> auto-refresh</label></header>
@@ -974,7 +996,7 @@ const V={
 async overview(){const o=await api("overview"),a=o.agent,c=o.counts;let h="";
  if(!a.alive)h+=`<div class="banner">Prod agent is not alive${a.heartbeat?` (last heartbeat ${ago(a.heartbeat)})`:" (no heartbeat file yet)"}. Jobs will wait in the queue.</div>`;
  if(a.heartbeat&&!a.layout_ok)h+=`<div class="banner">Agent folder layout ${a.layout} differs from this code: update PROD.</div>`;
- if(o.last_agent_error)h+=`<div class="banner warn">Last agent error: <pre>${esc(JSON.stringify(o.last_agent_error,null,2))}</pre></div>`;
+ if(o.last_agent_error)h+=`<div class="banner warn"><button class="btn" style="float:right" title="Hide this error until the agent hits a new one" onclick="dismissError()">Dismiss</button>Last agent error: <pre>${esc(JSON.stringify(o.last_agent_error,null,2))}</pre></div>`;
  if(o.agents_alive>1)h+=`<div class="banner">${o.agents_alive} agents are alive on this shared folder: <a href="#agents" onclick="go('agents')">see the Agents tab</a> and stop the extras.</div>`;
  if(c.awaiting_approval)h+=`<div class="banner warn">${c.awaiting_approval} job(s) waiting for a person on PROD to approve.</div>`;
  h+=`<div class="grid">`+card("Agent",a.alive?"alive":"down",a.heartbeat?"heartbeat "+ago(a.heartbeat)+(a.host?" · "+esc(a.host):""):"",a.alive?"ok":"bad")
@@ -1068,51 +1090,70 @@ async function schedRun(id,run){const d=$("#drawer");d.innerHTML="Loading...";
    +(x.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(x.error,null,2))}</pre>`:"")
    +`<h2>Log</h2><pre id="joblog">${esc((x.log||[]).join("\n")||"(empty)")}</pre>`;const jl=$("#joblog");if(jl)jl.scrollTop=jl.scrollHeight}
  catch(e){d.innerHTML=XBTN+`<p class="bad">${esc(e.message)}</p>`}}
+const DANGER=/^(Force stop|Stop|Delete|Deploy)/;
+function dialog(msg,ok,danger,title,cancel){return new Promise(res=>{
+ const o=document.createElement("div");o.className="mbk";
+ o.innerHTML=`<div class="mbx${danger?" bad":""}" role="dialog" aria-modal="true"><h3></h3><p></p><div class="mact"></div></div>`;
+ o.querySelector("h3").textContent=title;o.querySelector("p").textContent=msg;
+ const act=o.querySelector(".mact"),done=v=>{document.removeEventListener("keydown",key,true);o.remove();res(v)};
+ const key=e=>{if(e.key==="Escape"){e.preventDefault();done(false)}};document.addEventListener("keydown",key,true);
+ const mk=(t,cls,v)=>{const b=document.createElement("button");b.className="btn "+cls;b.textContent=t;b.onclick=()=>done(v);act.appendChild(b);return b};
+ let first;if(cancel)first=mk("Cancel","",false);const okb=mk(ok,danger?"danger":"",true);
+ o.addEventListener("mousedown",e=>{if(e.target===o)done(false)});document.body.appendChild(o);(danger&&first?first:okb).focus()})}
+function ask(msg){const v=(msg.match(/^(Force stop|Stop|Delete|Restore|Queue|Run|Deploy)/)||["Confirm"])[0];
+ return dialog(msg,v,DANGER.test(msg),"Please confirm",true)}
+function say(msg){return dialog(String(msg),"OK",false,"Something went wrong",false)}
 async function stopAgent(inst,now){
- if(!confirm("Stop prod agent "+inst+(now?" NOW (its running job is killed; a stale entry is marked force stopped)":" (it finishes its running job first)")+"?"))return;
+ if(!await ask("Stop prod agent "+inst+(now?" NOW (its running job is killed; a stale entry is marked force stopped)":" (it finishes its running job first)")+"?"))return;
  try{const r=await fetch("/api/stop_agent",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({instance:inst,now:now})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
- catch(e){alert(e.message)}}
+ catch(e){say(e.message)}}
 async function pauseSched(id,paused){
  try{const r=await fetch("/api/schedule_pause",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id,paused:paused})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
- catch(e){alert(e.message)}}
-async function restoreSched(id){if(!confirm("Restore schedule "+id+"? It starts again from run 0 (if its end date has passed it runs 7 more days)."))return;
+ catch(e){say(e.message)}}
+async function dismissError(){
+ try{const r=await fetch("/api/dismiss_error",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:"{}"});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
+ catch(e){say(e.message)}}
+async function restoreSched(id){if(!await ask("Restore schedule "+id+"? It starts again from run 0 (if its end date has passed it runs 7 more days)."))return;
  try{const r=await fetch("/api/schedule_restore",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
- catch(e){alert(e.message)}}
+ catch(e){say(e.message)}}
 async function sigSched(id,what){
  try{const r=await fetch("/api/schedule_"+what,{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
- catch(e){alert(e.message)}}
+ catch(e){say(e.message)}}
 async function jobPost(what,id){
  const r=await fetch("/api/job_"+what,{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id})});
  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
-async function stopJob(id){if(!confirm("Stop job "+id+"? A running job is killed (process tree) and a waiting one never starts; it ends as cancelled."))return;
- try{await jobPost("stop",id);job(id)}catch(e){alert(e.message)}}
-async function rerunJob(id){if(!confirm("Queue job "+id+" again with the same operation and arguments?"))return;
- try{const j=await jobPost("rerun",id);job(j.id);render()}catch(e){alert(e.message)}}
-async function runStop(id,run,force){if(!confirm((force?"Force stop":"Stop")+" this run of schedule "+id+"? Its process tree is killed and the run ends as cancelled."+(force?" If no agent is running it (a leftover run), it is just closed as cancelled.":"")))return;
+async function stopJob(id){if(!await ask("Stop job "+id+"? A running job is killed (process tree) and a waiting one never starts; it ends as cancelled."))return;
+ try{await jobPost("stop",id);job(id)}catch(e){say(e.message)}}
+async function rerunJob(id){if(!await ask("Queue job "+id+" again with the same operation and arguments?"))return;
+ try{const j=await jobPost("rerun",id);job(j.id);render()}catch(e){say(e.message)}}
+async function runStop(id,run,force){if(!await ask((force?"Force stop":"Stop")+" this run of schedule "+id+"? Its process tree is killed and the run ends as cancelled."+(force?" If no agent is running it (a leftover run), it is just closed as cancelled.":"")))return;
  try{const r=await fetch("/api/schedule_stop",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id,run:run,force:!!force})});
-  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);setTimeout(()=>schedRun(id,run),1500)}catch(e){alert(e.message)}}
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);setTimeout(()=>schedRun(id,run),1500)}catch(e){say(e.message)}}
 async function runRetry(id){
+ if(!await askRetry(id))return;
  try{const r=await fetch("/api/schedule_retry",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id})});
-  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);setTimeout(()=>sched(id),1500)}catch(e){alert(e.message)}}
-function stopSched(id){if(confirm("Force stop the run in progress of schedule "+id+"? Its process tree is killed and the run ends as cancelled."))sigSched(id,"stop")}
-function retrySched(id){sigSched(id,"retry")}
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);setTimeout(()=>sched(id),1500)}catch(e){say(e.message)}}
+async function stopSched(id){if(await ask("Force stop the run in progress of schedule "+id+"? Its process tree is killed and the run ends as cancelled."))sigSched(id,"stop")}
+const askRetry=id=>ask("Run schedule "+id+" again now? It runs once, outside its cron times, with the same operation and arguments.");
+async function retrySched(id){if(await askRetry(id))sigSched(id,"retry")}
 async function delSched(id){
- if(!confirm("Delete schedule "+id+"? It stops running and cannot be restored."))return;
+ if(!await ask("Delete schedule "+id+"? It stops running and cannot be restored."))return;
  try{const r=await fetch("/api/schedule_delete",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({id:id})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);render()}
- catch(e){alert(e.message)}}
+ catch(e){say(e.message)}}
 async function decide(key,ok){
  let reason="";if(!ok)reason=prompt("Reason for rejecting (optional)")??null;if(reason===null)return;
- if(ok&&!confirm("Run "+key+" on PROD exactly as shown?"))return;
+ if(ok&&!await ask("Run "+key+" on PROD exactly as shown?"))return;
  try{const r=await fetch(ok?"/api/approve":"/api/reject",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({key:key,reason:reason})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);$('#drawer').className='';render()}
- catch(e){alert(e.message)}}
+ catch(e){say(e.message)}}
 async function pushProd(){const f=$("#dforce").checked;
- if(!confirm("Deploy this machine's code to PROD"+(f?" (force)":"")+"? The prod agent will restart."))return;
+ if(!await ask("Deploy this machine's code to PROD"+(f?" (force)":"")+"? The prod agent will restart."))return;
  const b=$("#dgo"),m=$("#dmsg");b.disabled=true;m.textContent="building and queueing...";
  try{const r=await fetch("/api/update",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({force:f,note:$("#dnote").value})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);

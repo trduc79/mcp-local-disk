@@ -286,3 +286,15 @@ def test_deleted_schedule_is_flagged_and_listed_last(env, serve):
     ids = [(x["id"], x["deleted"]) for x in json.loads(get(base + "/api/schedules")[1])]
     assert ids == [(keep, False), (sid, True)]               # deleted ones come last
     assert json.loads(get(base + "/api/overview")[1])["schedules"] == 1   # and do not count
+
+def test_dismiss_agent_error(tmp_path, monkeypatch):
+    import json
+    import talkdisk_web as w
+    monkeypatch.setattr(w, "local_dir", lambda: str(tmp_path / "local"))
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "agent.last_error.json").write_text(json.dumps({"type": "PermissionError"}))
+    w.dismiss_agent_error(str(root))
+    assert not (root / "agent.last_error.json").exists()
+    assert (root / "agent.last_error.dismissed.json").exists()
+    w.dismiss_agent_error(str(root))          # nothing to dismiss: no error
