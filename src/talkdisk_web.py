@@ -118,7 +118,8 @@ def _job_summary(base, jid):
     with _cache_lock:
         if state == "finished" and folder in _finished_cache:
             return _finished_cache[folder]
-    main = _read_json(os.path.join(folder, tc.MAIN_FILE)) or {}
+    main = _read_json(os.path.join(folder, tc.MAIN_FILE)) \
+        or _read_json(os.path.join(folder, tc.PREPARING_FILE)) or {}   # preparing: DEV is still building the payload
     st = tc.read_state(base, jid) or {}
     item = {"id": jid, "state": state, "op": main.get("op"), "note": main.get("note"),
             "by": main.get("submitted_by"), "created_at": main.get("created_at"),
@@ -516,12 +517,25 @@ def deploy_info(root):
     return info
 
 
-def deploy(root, force=False, note=""):
-    """Build + sign + queue agent.update (dev_client.update_prod). Returns the job id and package facts."""
+def deploy(root, force=False, note="", on_done=None):
+    """Reserve the agent.update job (visible at once as `preparing`), then build + sign + queue it in the background
+    (dev_client.update_prod). Returns the job id right away; a failed build ends the job as failed with the reason."""
     import dev_client
-    job_id, pkg = dev_client.update_prod(root, force=bool(force), note=_cap(str(note or ""), 200))
-    return {"ok": True, "job_id": job_id, "package": pkg["name"], "agent_version": pkg.get("agent_version"),
-            "sha256": pkg["sha256"]}
+    import talkdisk_update
+    talkdisk_update.load_key()   # no signing key: fail now instead of leaving a job that can never be built
+    note = _cap(str(note or ""), 200)
+    job_id = dev_client.reserve_update(root, force=bool(force), note=note)
+
+    def work():
+        try:
+            dev_client.update_prod(root, force=bool(force), note=note, job_id=job_id)
+        except Exception:  # noqa: BLE001 - update_prod already recorded the failure on the job
+            pass
+        finally:
+            if on_done:
+                on_done()
+    threading.Thread(target=work, name="deploy-%d" % job_id, daemon=True).start()
+    return {"ok": True, "job_id": job_id, "preparing": True}
 
 
 # ------------------------------------------------------------------ PROD only
@@ -921,12 +935,16 @@ def _do_post(self):
             return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
     if not s.deploy_lock.acquire(blocking=False):
         return self._json({"error": "an update is already being built"}, 409)
+    started = False
     try:
-        return self._json(deploy(s.root, body.get("force"), body.get("note")))
-    except Exception as exc:  # noqa: BLE001 - UpdateError, missing key, share unreachable
+        out = deploy(s.root, body.get("force"), body.get("note"), on_done=s.deploy_lock.release)
+        started = True
+        return self._json(out)
+    except Exception as exc:  # noqa: BLE001 - missing key, share unreachable
         return self._json({"error": "%s: %s" % (type(exc).__name__, exc)}, 500)
     finally:
-        s.deploy_lock.release()
+        if not started:
+            s.deploy_lock.release()
 
 
 Handler.do_POST = _do_post
@@ -1052,7 +1070,7 @@ const dur=s=>s==null?"":s<1?(s*1000).toFixed(0)+" ms":s<90?s.toFixed(1)+" s":s<5
 const ago=iso=>{if(!iso)return"";const s=(Date.now()-Date.parse(iso))/1000;return isNaN(s)?esc(iso):(s<0?"in "+dur(-s):dur(s)+" ago")};
 const kb=b=>b==null?"":b<1024?b+" B":b<1048576?(b/1024).toFixed(1)+" KB":(b/1048576).toFixed(1)+" MB";
 const pill=(t,c)=>`<span class="pill ${c||cls(t)}">${esc(t==null?"":t)}</span>`;
-function cls(s){s=String(s);return /^(ok|finished|active|approved|true)$/.test(s)?"ok":/fail|error|reject|timeout|cancel|expired|declin|false/.test(s)?"bad":/run|wait|queue|await|pending|paused/.test(s)?"warn":""}
+function cls(s){s=String(s);return /^(ok|finished|active|approved|true)$/.test(s)?"ok":/fail|error|reject|timeout|cancel|expired|declin|false/.test(s)?"bad":/run|wait|queue|await|pending|paused|prepar/.test(s)?"warn":""}
 const card=(k,v,s,c)=>`<div class="card"><div class="k">${esc(k)}</div><div class="v ${c||""}">${v}</div><div class="s">${s||""}</div></div>`;
 const table=(heads,rows,empty)=>rows.length?`<table><tr>${heads.map(h=>`<th>${h}</th>`).join("")}</tr>${rows.join("")}</table>`:`<p class="mut">${empty||"Nothing to show."}</p>`;
 const dl=o=>`<dl>${Object.entries(o).filter(([,v])=>v!=null&&v!=="").map(([k,v])=>`<dt>${esc(k)}</dt><dd>${typeof v==="object"?`<pre>${esc(JSON.stringify(v,null,2))}</pre>`:esc(v)}</dd>`).join("")}</dl>`;
@@ -1111,7 +1129,7 @@ async config(){const c=await api("config");const yes=b=>pill(b?"set":"missing",b
  `<p class="tip">.env file next to src/: ${c.env_file?"found":"not found"}</p><h2>SQL hosts configured</h2><p>${c.sql_hosts&&c.sql_hosts.length?c.sql_hosts.map(h=>pill(h,"")).join(" "):'<span class="mut">none / unknown</span>'}</p><h2>Python packages</h2><p>${Object.entries(c.packages).map(([k,v])=>pill(k+(v?"":" missing"),v?"ok":"warn")).join(" ")}</p><h2>Command line tools on PATH</h2><p>${Object.entries(c.tools).map(([k,v])=>pill(k+(v?"":" missing"),v?"ok":"warn")).join(" ")}</p>`}
 };
 async function job(id){const d=$("#drawer");d.className="open";d.innerHTML="Loading...";
- try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+`<p class="acts">${j.state!=="finished"?(j.stopping?`<span class="mut">stop requested...</span>`:`<button class="btn danger" onclick="stopJob(${j.id})">&#9632; Stop</button>`):""}${j.state==="finished"&&ROLE==="dev"?`<button class="btn${j.status&&j.status!=="ok"?" warn":""}" onclick="rerunJob(${j.id})">&#8635; ${j.status&&j.status!=="ok"?"Retry (failed)":"Rerun"}</button>`:""}</p>`+(ROLE==="prod"&&j.state==="awaiting_approval"?`<p><button onclick="decide('job-${j.id}',true)">Approve</button> <button onclick="decide('job-${j.id}',false)">Reject</button></p>`:"")+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
+ try{const j=await api("job?id="+id);d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><h2 style="margin-top:0">Job ${j.id} ${pill(j.state)} ${j.status?pill(j.status):""}</h2>`+`<p class="acts">${j.state!=="finished"&&j.state!=="preparing"?(j.stopping?`<span class="mut">stop requested...</span>`:`<button class="btn danger" onclick="stopJob(${j.id})">&#9632; Stop</button>`):""}${j.state==="finished"&&ROLE==="dev"?`<button class="btn${j.status&&j.status!=="ok"?" warn":""}" onclick="rerunJob(${j.id})">&#8635; ${j.status&&j.status!=="ok"?"Retry (failed)":"Rerun"}</button>`:""}</p>`+(ROLE==="prod"&&j.state==="awaiting_approval"?`<p><button onclick="decide('job-${j.id}',true)">Approve</button> <button onclick="decide('job-${j.id}',false)">Reject</button></p>`:"")+dl({op:j.op,note:j.note,submitted_by:j.by,created_at:j.created_at,queue:j.queue,picked_up_at:j.picked_up_at,started_at:j.started_at,finished_at:j.finished_at,duration:dur(j.duration_sec),rows:j.rows,result_size:kb(j.result_bytes),approved_by:j.approved_by,stop_request:j.stop,timeout_sec:j.timeout,ttl_sec:j.ttl})+
   `<h2>Arguments</h2><pre>${esc(JSON.stringify(j.args,null,2))}</pre>`+(j.error?`<h2 class="bad">Error</h2><pre>${esc(JSON.stringify(j.error,null,2))}</pre>`:"")+`<h2>Log</h2><pre id="joblog">${esc((j.log||[]).join("\n")||"(empty)")}</pre>`;const jl=$("#joblog");if(jl)jl.scrollTop=jl.scrollHeight}
  catch(e){d.innerHTML=`<button class="x" onclick="$('#drawer').className=''">×</button><p class="bad">${esc(e.message)}</p>`}}
 const MON=["","Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"],DOW=["Sun","Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
@@ -1219,10 +1237,10 @@ async function decide(key,ok){
  catch(e){say(e.message)}}
 async function pushProd(){const f=$("#dforce").checked;
  if(!await ask("Deploy this machine's code to PROD"+(f?" (force)":"")+"? The prod agent will restart."))return;
- const b=$("#dgo"),m=$("#dmsg");b.disabled=true;m.textContent="building and queueing...";
+ const b=$("#dgo"),m=$("#dmsg");b.disabled=true;m.textContent="reserving job...";
  try{const r=await fetch("/api/update",{method:"POST",headers:{"Content-Type":"application/json","X-Talkdisk-Token":TOKEN},body:JSON.stringify({force:f,note:$("#dnote").value})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
-  m.innerHTML="queued as job "+j.job_id+" ("+esc(j.package)+")";job(j.job_id)}
+  m.innerHTML="preparing job "+j.job_id+" (building and signing the package)";job(j.job_id)}
  catch(e){m.innerHTML=`<span class="bad">${esc(e.message)}</span>`}b.disabled=false}
 async function render(){if(tab==="deploy"&&$("#dgo")&&$("#dgo").disabled)return;try{$("#main").innerHTML=await V[tab]();if(tab==="log"){const p=$("#agentlog");if(p)p.scrollTop=p.scrollHeight}$("#stamp").textContent="updated "+new Date().toLocaleTimeString()}catch(e){if(e instanceof TypeError&&$("#main").children.length){$("#stamp").textContent="connection lost, retrying... (showing data from "+$("#stamp").textContent.replace("updated ","")+")"}else $("#main").innerHTML=`<div class="banner">${esc(e.message)}</div>`}}
 function nav(){$("#nav").innerHTML=TABS.map(t=>`<button class="${t[0]===tab?"on":""}" onclick="go('${t[0]}')">${t[1]}</button>`).join("")}

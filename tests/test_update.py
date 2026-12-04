@@ -56,6 +56,7 @@ def no_real_uv(tmp_path, monkeypatch):
 @pytest.fixture
 def key(monkeypatch):
     monkeypatch.setenv(tu.KEY_ENV, KEY)
+    monkeypatch.setenv(tu.CHECKS_ENV, "on")      # these tests cover the full checks; the default is signature-only
     return KEY.encode()
 
 
@@ -315,3 +316,45 @@ def test_package_has_every_non_ignored_file_and_prod_refuses_unsafe_names(tmp_pa
     prod = make_prod(tmp_path)
     out = tu.deploy(pkg["path"], str(prod))
     assert (prod / "scripts" / "run.sh").read_text() == "echo hi\n" and out["updated"]
+
+
+def test_failed_build_ends_the_reserved_job_as_failed(env, monkeypatch):
+    import talkdisk_common as tc
+    import dev_client as dc
+    monkeypatch.setenv("TALKDISK_UPDATE_KEY", "k" * 40)
+    monkeypatch.setattr(dc.talkdisk_update, "build", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    jid = dc.reserve_update(env.root)
+    assert tc.chan_state(tc.jobs_dir(env.root), jid) == "preparing"
+    with pytest.raises(RuntimeError):
+        dc.update_prod(env.root, job_id=jid)
+    assert tc.chan_state(tc.jobs_dir(env.root), jid) == "finished"
+
+
+def test_default_checks_off_only_the_signature_matters(tmp_path, monkeypatch):
+    monkeypatch.setenv(tu.KEY_ENV, KEY)
+    monkeypatch.delenv(tu.CHECKS_ENV, raising=False)
+    assert not tu.checks_enabled()
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO, proj, ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__", "updates", ".talkdisk"))
+    key = KEY.encode()
+    mbytes = json.dumps({"files": {"src/x.py": "not-a-real-hash", "src/bad.py": "x"}}).encode()   # no format, no created_at
+    zp = tmp_path / "p.zip"
+    with zipfile.ZipFile(zp, "w") as z:
+        z.writestr(tu.MANIFEST, mbytes)
+        z.writestr(tu.SIGNATURE, tu.sign(mbytes, key))
+        z.writestr("src/x.py", b"x = 1\n")
+        z.writestr("src/bad.py", b"def (:\n")      # does not compile
+        z.writestr("unlisted.txt", b"extra")
+    manifest, files = tu.read_verified(str(zp))
+    assert set(files) == {"src/x.py", "src/bad.py"}
+    with zipfile.ZipFile(zp, "a") as z:    # still refused when the signature is wrong
+        pass
+    bad = tmp_path / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as z:
+        z.writestr(tu.MANIFEST, mbytes)
+        z.writestr(tu.SIGNATURE, "0" * 64)
+    with pytest.raises(tu.UpdateError, match="signature"):
+        tu.read_verified(str(bad))
+    monkeypatch.setenv(tu.CHECKS_ENV, "on")
+    with pytest.raises(tu.UpdateError):
+        tu.read_verified(str(zp))

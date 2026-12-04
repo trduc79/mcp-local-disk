@@ -25,6 +25,7 @@ Exit code of run/result: 0 ok, 1 otherwise, 2 no result yet.
 
 import argparse
 import getpass
+import sqlite3
 import json
 import os
 import re
@@ -52,7 +53,7 @@ def _validate_dev(op, args):
 QUEUES = ("priority", "normal")
 
 
-def submit(root, op, args=None, timeout=3600, ttl=21600, note="", db=None, queue="normal"):
+def submit(root, op, args=None, timeout=3600, ttl=21600, note="", db=None, queue="normal", job_id=None):
     """Queue a job for prod. queue="priority" runs it ahead of the normal queue (see ask_prod / set_queue).
     agent.update (also when retried) always goes to the priority queue."""
     if op == "agent.update":
@@ -67,22 +68,72 @@ def submit(root, op, args=None, timeout=3600, ttl=21600, note="", db=None, queue
     tc.ensure_layout(root)
     check_agent_layout(root)
     user, created = getpass.getuser(), tc.utcnow_iso()
-    job_id = tc.next_job_id(root, tc.resolve_db(db), op, note, user, created,
-                            extra=talkdisk_metrics.submission_columns("job", op, args, timeout, int(ttl)))
+    cols = talkdisk_metrics.submission_columns("job", op, args, timeout, int(ttl))
+    if job_id is None:
+        job_id = tc.next_job_id(root, tc.resolve_db(db), op, note, user, created, extra=cols)
+    else:  # ID reserved earlier (reserve_update): fill in the audit columns now that the arguments are known
+        _fill_reserved(tc.resolve_db(db), job_id, note, cols)
     job = {"id": job_id, "op": op, "args": args, "timeout": timeout, "ttl_sec": int(ttl),
            "note": note, "submitted_by": user, "created_at": created, "queue": queue}
     tc.write_main(tc.jobs_dir(root), job_id, job)
     return job_id
 
 
-def update_prod(root, src=None, force=False, note="", db=None):
+def _fill_reserved(db_path, job_id, note, cols):
+    con = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+    try:
+        sets = dict(cols, note=note)
+        con.execute("UPDATE jobs SET %s WHERE id=?" % ",".join("%s=?" % k for k in sets),
+                    tuple(sets.values()) + (job_id,))
+    finally:
+        con.close()
+
+
+def reserve_update(root, force=False, note="", db=None):
+    """Allocate the agent.update job ID up front and mark it `preparing` (building and signing the package can take
+    a while on a slow share). There is no main.json yet, so PROD cannot see it; update_prod(job_id=...) completes it."""
+    tc.ensure_layout(root)
+    check_agent_layout(root)
+    user, created = getpass.getuser(), tc.utcnow_iso()
+    cols = talkdisk_metrics.submission_columns("job", "agent.update", {"force": bool(force)}, 3600, 21600)
+    job_id = tc.next_job_id(root, tc.resolve_db(db), "agent.update", note or "update prod code (preparing)", user, created,
+                            extra=cols)
+    folder = tc.id_dir(tc.jobs_dir(root), job_id)
+    os.makedirs(folder, exist_ok=True)
+    tc.write_json_atomic(os.path.join(folder, tc.PREPARING_FILE),
+                         {"id": job_id, "op": "agent.update", "submitted_by": user, "created_at": created,
+                          "note": note, "queue": "priority"})
+    return job_id
+
+
+def update_prod(root, src=None, force=False, note="", db=None, job_id=None):
     """Build and sign a code package from the project folder `src` (default: this project) into <root>/updates and queue an
     `agent.update` job for it. Prod verifies the signature, deploys, runs `uv sync` if dependencies changed
     and restarts itself. Returns (job_id, package info)."""
-    pkg = talkdisk_update.build(src or tc.PROJECT_DIR, talkdisk_update.updates_dir(root))
-    job_id = submit(root, "agent.update", {"package": pkg["name"], "sha256": pkg["sha256"], "force": bool(force)},
-                    note=note or "update prod code to %s" % pkg["agent_version"], db=db)
+    if job_id is None:
+        job_id = reserve_update(root, force=force, note=note, db=db)
+    folder = tc.id_dir(tc.jobs_dir(root), job_id)
+    try:
+        pkg = talkdisk_update.build(src or tc.PROJECT_DIR, talkdisk_update.updates_dir(root))
+    except BaseException as exc:  # the reserved ID must not stay "preparing" forever
+        _fail_preparing(folder, exc)
+        raise
+    submit(root, "agent.update", {"package": pkg["name"], "sha256": pkg["sha256"], "force": bool(force)},
+           note=note or "update prod code to %s" % pkg["agent_version"], db=db, job_id=job_id)
+    try:
+        os.remove(os.path.join(folder, tc.PREPARING_FILE))
+    except OSError:
+        pass
     return job_id, pkg
+
+
+def _fail_preparing(folder, exc):
+    try:
+        tc.write_json_atomic(os.path.join(folder, tc.ERROR_FILE),
+                             {"error": "update build failed: %s: %s" % (type(exc).__name__, exc)})
+        tc.write_finished(folder, 1)
+    except OSError:
+        pass
 
 
 def retry_job(root, job_id, overrides=None, note="", queue=None, db=None):

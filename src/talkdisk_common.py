@@ -64,6 +64,7 @@ LAYOUT_VERSION = 2
 JOBS = "jobs"
 MAIN_FILE, SCHEDULE_FILE, CONTROL_FILE = "main.json", "schedule.json", "control.json"
 PING_FILE, PONG_FILE, QUEUE_FILE, STOP_FILE = "ping.json", "pong.json", "queue.json", "stop.json"
+PREPARING_FILE = "preparing.json"  # jobs/<id>/preparing.json: DEV reserved the ID and is still building the payload (no main.json yet, so PROD ignores it)
 DELETED_FILE = "deleted.json"   # schedules/<id>/deleted.json: copy of the definition kept when a schedule is deleted, so it can be restored
 REARM_FILE = "rearm.json"       # schedules/<id>/rearm.json: "enable a completed schedule again" (dashboard switch); the agent consumes it
 RETRY_FILE = "retry.json"       # schedules/<id>/retry.json: "run this schedule once now" (dashboard Retry); stop.json there = force stop
@@ -302,7 +303,7 @@ def tail_log(folder, lines=20):
 
 
 def chan_state(base, job_id):
-    """finished | running | awaiting_approval | queued | unknown, from the files in the ID's folder."""
+    """finished | running | awaiting_approval | queued | preparing | unknown, from the files in the ID's folder."""
     folder = id_dir(base, job_id)
     if os.path.exists(os.path.join(folder, FINISHED_FILE)):
         return "finished"
@@ -311,6 +312,8 @@ def chan_state(base, job_id):
         return st["state"]
     if os.path.exists(os.path.join(folder, MAIN_FILE)):
         return "queued"
+    if os.path.exists(os.path.join(folder, PREPARING_FILE)):
+        return "preparing"
     return "unknown"
 
 

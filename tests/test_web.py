@@ -1,5 +1,6 @@
 """Read-only web dashboard: JSON endpoints, host check, no result data, no HTML injection, no writes."""
 import json
+import time
 import threading
 import urllib.error
 import urllib.request
@@ -162,9 +163,16 @@ def test_deploy_info_and_push(env, serve, monkeypatch):
     tok = _token(base)
     code, body = post(base + "/api/update", {"note": "from web"}, {"X-Talkdisk-Token": tok})
     r = json.loads(body)
-    assert code == 200 and r["ok"] and r["package"].startswith("talkdisk-")
-    jobs = json.loads(get(base + "/api/jobs")[1])
-    assert jobs[0]["id"] == r["job_id"] and jobs[0]["op"] == "agent.update"
+    assert code == 200 and r["ok"] and r["preparing"]
+    deadline = time.time() + 20      # built in the background: the job is visible at once, `queued` once it is ready
+    while True:
+        jobs = json.loads(get(base + "/api/jobs")[1])
+        assert jobs[0]["id"] == r["job_id"] and jobs[0]["op"] == "agent.update"
+        if jobs[0]["state"] == "queued" or time.time() > deadline:
+            break
+        assert jobs[0]["state"] == "preparing"
+        time.sleep(0.05)
+    assert jobs[0]["state"] == "queued"
 
 
 def test_deploy_post_is_guarded(env, serve, monkeypatch):

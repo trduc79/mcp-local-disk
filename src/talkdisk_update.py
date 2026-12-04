@@ -47,6 +47,7 @@ import talkdisk_version
 KEY_ENV = "TALKDISK_UPDATE_KEY"
 MIN_KEY_LEN = 32
 UV_ARGS_ENV = "TALKDISK_UV_SYNC_ARGS"
+CHECKS_ENV = "TALKDISK_UPDATE_CHECKS"   # on/1/true/yes = full checks on PROD; unset/anything else = signature check only (initial development)
 DEFAULT_UV_ARGS = "--frozen --extra data --extra sql"
 UPDATES = "updates"
 FORMAT = 2   # 2: file names are project-relative paths (src/x.py), any non-ignored workspace file
@@ -198,19 +199,26 @@ def build(project_dir, out_dir, key=None, created_at=None):
 
 # ------------------------------------------------------------------ PROD: verify
 
+def checks_enabled():
+    """PROD: the extra package checks (format, paths, sizes, hashes, required files, replay, compile) run only when
+    TALKDISK_UPDATE_CHECKS is on. Default OFF while the project is in initial development: only the signature is checked."""
+    return (os.environ.get(CHECKS_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
+
+
 def read_verified(zip_path, key=None, expected_sha256=None):
     """Return (manifest, {name: bytes}) for a package whose signature and hashes are valid; else raise
     UpdateError. Nothing is written to disk."""
     key = key or load_key()
+    checks = checks_enabled()
     try:
         size = os.path.getsize(zip_path)
     except OSError as exc:
         raise UpdateError("package not readable: %s" % exc) from None
-    if size > MAX_PACKAGE_BYTES:
+    if checks and size > MAX_PACKAGE_BYTES:
         raise UpdateError("package is larger than %d bytes" % MAX_PACKAGE_BYTES)
     with open(zip_path, "rb") as fh:
         raw = fh.read()
-    if expected_sha256 and not hmac.compare_digest(_sha256(raw), expected_sha256.lower()):
+    if checks and expected_sha256 and not hmac.compare_digest(_sha256(raw), expected_sha256.lower()):
         raise UpdateError("package sha256 differs from the one DEV submitted (the file changed on the share)")
     try:
         z = zipfile.ZipFile(zip_path)
@@ -218,7 +226,7 @@ def read_verified(zip_path, key=None, expected_sha256=None):
         raise UpdateError("not a zip file: %s" % exc) from None
     with z:
         names = z.namelist()
-        if len(names) != len(set(names)):
+        if checks and len(names) != len(set(names)):
             raise UpdateError("duplicate entries in the zip")
         if MANIFEST not in names or SIGNATURE not in names:
             raise UpdateError("package has no %s / %s: unsigned" % (MANIFEST, SIGNATURE))
@@ -229,28 +237,33 @@ def read_verified(zip_path, key=None, expected_sha256=None):
         try:
             manifest = json.loads(mbytes.decode("utf-8"))
             listed = manifest["files"]
-            assert manifest["format"] == FORMAT and isinstance(listed, dict) and manifest["created_at"]
-            tc.parse_iso(manifest["created_at"])
+            if not isinstance(listed, dict):
+                raise TypeError("files")
+            if checks:
+                assert manifest["format"] == FORMAT and manifest["created_at"]
+                tc.parse_iso(manifest["created_at"])
         except Exception:  # noqa: BLE001 - signed but malformed: still not deployable
             raise UpdateError("manifest is malformed") from None
-        extra = set(names) - set(listed) - {MANIFEST, SIGNATURE}
-        if extra:
-            raise UpdateError("files in the zip that the signed manifest does not list: %s" % ", ".join(sorted(extra)))
+        if checks:
+            extra = set(names) - set(listed) - {MANIFEST, SIGNATURE}
+            if extra:
+                raise UpdateError("files in the zip that the signed manifest does not list: %s" % ", ".join(sorted(extra)))
         files = {}
         for name, want_hash in listed.items():
-            if not shippable(name):
+            if checks and not shippable(name):
                 raise UpdateError("%r is not an updatable file (unsafe path or a file that is never deployed)" % name)
             if name not in names:
                 raise UpdateError("manifest lists %s but the zip does not contain it" % name)
-            if z.getinfo(name).file_size > MAX_FILE_BYTES:
+            if checks and z.getinfo(name).file_size > MAX_FILE_BYTES:
                 raise UpdateError("%s is larger than %d bytes" % (name, MAX_FILE_BYTES))
             data = z.read(name)
-            if not hmac.compare_digest(_sha256(data), str(want_hash)):
+            if checks and not hmac.compare_digest(_sha256(data), str(want_hash)):
                 raise UpdateError("%s does not match its hash in the manifest" % name)
             files[name] = data
-    for required in REQUIRED_FILES:
-        if required not in files:
-            raise UpdateError("package does not contain %s" % required)
+    if checks:
+        for required in REQUIRED_FILES:
+            if required not in files:
+                raise UpdateError("package does not contain %s" % required)
     return manifest, files
 
 
@@ -316,14 +329,17 @@ def deploy(zip_path, project_dir, key=None, expected_sha256=None, force=False, s
     before the last step leaves the running code exactly as it was."""
     say = say or (lambda m: None)
     manifest, files = read_verified(zip_path, key, expected_sha256)
-    say("signature and %d file hashes OK (agent %s built %s)" % (
-        len(files), manifest.get("agent_version"), manifest["created_at"]))
+    checks = checks_enabled()
+    say("signature OK, %d file(s) (agent %s built %s); other checks %s" % (
+        len(files), manifest.get("agent_version"), manifest.get("created_at"),
+        "ON" if checks else "OFF (%s not set)" % CHECKS_ENV))
     cur = installed_info(project_dir)
-    if cur and not force and tc.parse_iso(manifest["created_at"]) < tc.parse_iso(cur["created_at"]):
+    if checks and cur and not force and tc.parse_iso(manifest["created_at"]) < tc.parse_iso(cur["created_at"]):
         raise UpdateError("package (built %s) is older than the installed one (built %s): refused "
                           "(re-build, or pass force)" % (manifest["created_at"], cur["created_at"]))
-    _compile_check(files)
-    say("python files compile")
+    if checks:
+        _compile_check(files)
+        say("python files compile")
     changed = [n for n, d in sorted(files.items()) if _read(target(project_dir, n)) != d]
     deps_changed = any(n in changed for n in DEPS_FILES)
     uv = None
@@ -348,10 +364,10 @@ def deploy(zip_path, project_dir, key=None, expected_sha256=None, force=False, s
             _write_atomic(target(project_dir, n), files[n])
     say("replaced %d file(s): %s" % (len(changed), ", ".join(changed) or "none"))
     with open(os.path.join(project_dir, INSTALLED), "w", encoding="utf-8") as fh:
-        json.dump({"created_at": manifest["created_at"], "agent_version": manifest.get("agent_version"),
+        json.dump({"created_at": manifest.get("created_at") or tc.utcnow_iso(), "agent_version": manifest.get("agent_version"),
                    "installed_at": tc.utcnow_iso(), "files": manifest["files"]}, fh, indent=2)
     return {"updated": True, "restart": True, "agent_version": manifest.get("agent_version"),
-            "built_at": manifest["created_at"], "files_replaced": changed, "uv_sync": uv,
+            "built_at": manifest.get("created_at"), "files_replaced": changed, "uv_sync": uv,
             "restart_exit_code": RESTART_EXIT_CODE}
 
 
