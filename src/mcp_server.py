@@ -4,7 +4,7 @@ Registered for this folder in .mcp.json. Tools:
 
   prod_sql          read-only SELECT on a configured SQL Server host
   prod_file         list / exists / wait on the prod VM disk
-  prod_blob         list / show / exists / wait / break_lease / head / read / parquet
+  prod_blob         list / show / exists / wait / break_lease / head / read / parquet / parquet_stats
   prod_delta        info / head of a Delta table in blob storage
   prod_powershell   run a script (waits for human approval on prod in manual mode)
   prod_update       build + sign a code package; prod verifies, deploys, uv-syncs and restarts itself
@@ -95,11 +95,12 @@ TOOLS = [
                     "lease), show (one blob's properties, status, lease), exists, wait (until exists), "
                     "break_lease (WRITE: breaks the blob lease), head (first N<=100 lines of a text blob), "
                     "read (text blob up to max_bytes, default 1MB), parquet (schema, row count, first "
-                    "rows<=100, optional columns). Pass `url` (a blob URL) instead of account/container/name, or "
+                    "rows<=100, optional columns), parquet_stats (schema, row count, per-column min/max/null count from the "
+                    "footer only; fetches just the last bytes, so it is cheap on big files). Pass `url` (a blob URL) instead of account/container/name, or "
                     "account+container+name." + _DATA_NOTE,
      "inputSchema": _schema(dict(dict(_ACCT, **{
          "action": {"type": "string", "enum": ["list", "show", "exists", "wait", "break_lease",
-                                               "head", "read", "parquet"]},
+                                               "head", "read", "parquet", "parquet_stats"]},
          "name": {"type": "string", "description": "blob name (all actions except list)"},
          "prefix": {"type": "string"}, "max_items": {"type": "integer"},
          "lines": {"type": "integer"}, "max_bytes": {"type": "integer"},

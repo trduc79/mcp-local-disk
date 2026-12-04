@@ -12,6 +12,8 @@
     blob.head          first N lines (max 100) of a text blob
     blob.read          whole text blob, up to a size cap
     blob.parquet       schema, row count and first rows of a parquet blob (needs pyarrow)
+    blob.parquet_stats schema, row count and per-column min/max/null counts from the parquet footer only
+                       (downloads just the last bytes of the blob, not the whole file; needs pyarrow)
     delta.info         Delta table version, schema, partitions, recent history
     delta.head         first rows of a Delta table (needs the `deltalake` package)
     powershell.run     run a PowerShell script   (needs human approval on prod when
@@ -47,6 +49,7 @@ import datetime as _dt
 import decimal
 import fnmatch
 import glob
+import io
 import json
 import os
 import re
@@ -336,6 +339,10 @@ OPS = {
     "blob.parquet": {"args": dict(_ACCT, **{
         "name": (str, True, None, _blob_name),
         "rows": (int, False, 20, _clamp(0, MAX_ROWS)),
+        "columns": (list, False, None, _columns),
+    })},
+    "blob.parquet_stats": {"args": dict(_ACCT, **{
+        "name": (str, True, None, _blob_name),
         "columns": (list, False, None, _columns),
     })},
     "delta.info": {"args": dict(_ACCT, **{
@@ -702,10 +709,10 @@ def op_blob_break_lease(a):
             "lease_before": before, "lease_after": after}
 
 
-def _download(a, path, max_bytes=None):
+def _download(a, path, max_bytes=None, start=0):
     args = ["storage", "blob", "download"] + _loc(a) + ["--file", path, "--no-progress", "--overwrite"]
     if max_bytes:
-        args += ["--start-range", "0", "--end-range", str(max_bytes - 1)]
+        args += ["--start-range", str(start), "--end-range", str(start + max_bytes - 1)]
     _az(args, expect_json=False, timeout=1800)
 
 
@@ -786,6 +793,115 @@ def op_blob_parquet(a):
         return {"name": a["name"], "size": meta["size"], "last_modified": meta["last_modified"],
                 "num_rows": pf.metadata.num_rows, "num_row_groups": pf.metadata.num_row_groups,
                 "schema": schema, "columns": cols, "rows": rows}
+
+
+_STAT_TAIL = 65_536          # first guess for the parquet footer size (bytes)
+_STAT_TEXT = 40              # min/max strings are cut to this many characters
+
+
+class _TailFile(io.RawIOBase):
+    """Read-only file of `size` bytes of which only the last len(tail) bytes are present.
+    Enough for pyarrow to read a parquet footer; reading anything earlier raises."""
+
+    def __init__(self, size, tail):
+        self.size, self.tail, self.pos = size, tail, size
+        self.start = size - len(tail)
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = {0: off, 1: self.pos + off, 2: self.size + off}[whence]
+        return self.pos
+
+    def readinto(self, b):
+        n = max(0, min(len(b), self.size - self.pos))
+        if n and self.pos < self.start:
+            raise OpRuntimeError("parquet footer is larger than the bytes fetched")
+        lo = self.pos - self.start
+        b[:n] = self.tail[lo:lo + n]
+        self.pos += n
+        return n
+
+
+def _stat_value(v):
+    v = _jsonable(v)
+    return v[:_STAT_TEXT] + "..." if isinstance(v, str) and len(v) > _STAT_TEXT else v
+
+
+def _parquet_footer(a, size):
+    """Fetch only the footer: the last 64 KB, and more if the footer says it is bigger."""
+    with tc.tempdir() as d:
+        p = os.path.join(d, "tail.bin")
+        want = min(size, _STAT_TAIL)
+        for _ in range(2):
+            _download(a, p, want, start=size - want)
+            with open(p, "rb") as fh:
+                tail = fh.read()
+            if tail[-4:] != b"PAR1":
+                raise OpRejected("not a parquet file (no PAR1 magic at the end)")
+            flen = int.from_bytes(tail[-8:-4], "little") + 8
+            if flen <= len(tail) or len(tail) >= size:
+                return tail
+            want = min(size, flen)
+        raise OpRuntimeError("could not read the parquet footer")
+
+
+def op_blob_parquet_stats(a):
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        raise OpConfigError("pyarrow is not installed on prod (pip install pyarrow)") from None
+    meta = op_blob_show(a)
+    size = meta["size"] or 0
+    if size < 12:
+        raise OpRejected("blob is %s bytes, too small to be a parquet file" % size)
+    md = pq.read_metadata(_TailFile(size, _parquet_footer(a, size)))
+    names = [md.schema.column(i).path for i in range(md.num_columns)]
+    missing = [c for c in (a["columns"] or []) if c not in names]
+    if missing:
+        raise OpRejected("unknown column(s): %s" % ", ".join(missing))
+    cols = []
+    for i, name in enumerate(names):
+        if a["columns"] and name not in a["columns"]:
+            continue
+        sc = md.schema.column(i)
+        c = {"name": name, "type": str(sc.physical_type), "logical_type": str(sc.logical_type),
+             "compression": None, "null_count": 0, "min": None, "max": None, "stats_complete": True,
+             "distinct_count": None, "compressed_bytes": 0, "uncompressed_bytes": 0}
+        for g in range(md.num_row_groups):
+            cc = md.row_group(g).column(i)
+            c["compression"] = cc.compression
+            c["compressed_bytes"] += cc.total_compressed_size
+            c["uncompressed_bytes"] += cc.total_uncompressed_size
+            st = cc.statistics
+            if st is None:
+                c["stats_complete"] = False
+                continue
+            if st.has_null_count:
+                c["null_count"] += st.null_count
+            else:
+                c["stats_complete"] = False
+            if st.has_min_max:
+                lo, hi = st.min, st.max
+                c["min"] = lo if c["min"] is None or lo < c["min"] else c["min"]
+                c["max"] = hi if c["max"] is None or hi > c["max"] else c["max"]
+            elif st.null_count != cc.num_values:
+                c["stats_complete"] = False
+            if md.num_row_groups == 1 and st.distinct_count is not None:
+                c["distinct_count"] = st.distinct_count
+        c["min"], c["max"] = _stat_value(c["min"]), _stat_value(c["max"])
+        cols.append(c)
+    return {"name": a["name"], "size": size, "last_modified": meta["last_modified"],
+            "num_rows": md.num_rows, "num_row_groups": md.num_row_groups, "created_by": md.created_by,
+            "bytes_fetched": min(size, _STAT_TAIL) if size <= _STAT_TAIL else "footer only",
+            "columns": cols}
 
 
 def _delta_log_entries(a):
@@ -960,7 +1076,7 @@ HANDLERS = {
     "file.list": op_file_list, "file.exists": op_file_exists, "file.wait": op_file_wait,
     "blob.list": op_blob_list, "blob.show": op_blob_show, "blob.exists": op_blob_exists,
     "blob.wait": op_blob_wait, "blob.break_lease": op_blob_break_lease,
-    "blob.head": op_blob_head, "blob.read": op_blob_read, "blob.parquet": op_blob_parquet,
+    "blob.head": op_blob_head, "blob.read": op_blob_read, "blob.parquet": op_blob_parquet, "blob.parquet_stats": op_blob_parquet_stats,
     "delta.info": op_delta_info, "delta.head": op_delta_head,
     "powershell.run": op_powershell_run,
     "agent.update": op_agent_update,

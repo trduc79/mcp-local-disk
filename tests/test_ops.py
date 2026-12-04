@@ -300,6 +300,35 @@ def test_blob_url_cannot_bypass_guard_rails(env):
     assert az_calls(env) == []
 
 
+def test_blob_parquet_stats_reads_only_the_footer(env):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+    import random
+    rnd = random.Random(1)
+    n = 40000                                       # bigger than the 64 KB tail, so the footer is a partial read
+    tbl = pa.table({"id": list(range(n)), "name": ["x" * 60 + str(rnd.random()) for _ in range(n)],
+                    "opt": pa.array([None if i % 4 == 0 else float(i) for i in range(n)], pa.float64())})
+    path = env.container / "big.parquet"
+    pq.write_table(tbl, str(path), row_group_size=10000, compression="none")
+    size = path.stat().st_size
+    assert size > ops._STAT_TAIL
+    code, p = run("blob.parquet_stats", account="acct1", container="raw", name="big.parquet")
+    assert code == 0 and p["num_rows"] == n and p["num_row_groups"] == 4 and p["size"] == size
+    c = {x["name"]: x for x in p["columns"]}
+    assert (c["id"]["min"], c["id"]["max"], c["id"]["null_count"]) == (0, n - 1, 0)
+    assert c["opt"]["null_count"] == n // 4 and c["opt"]["min"] == 1.0
+    assert len(c["name"]["min"]) <= ops._STAT_TEXT + 3                              # long strings are cut
+    code, p = run("blob.parquet_stats", account="acct1", container="raw", name="big.parquet", columns=["id"])
+    assert [x["name"] for x in p["columns"]] == ["id"]
+    assert run("blob.parquet_stats", account="acct1", container="raw", name="big.parquet",
+               columns=["nope"])[0] == ops.EXIT_REJECTED
+    (env.container / "t.txt").write_text("not parquet at all, just text\n")
+    assert run("blob.parquet_stats", account="acct1", container="raw", name="t.txt")[0] == ops.EXIT_REJECTED
+    # only the tail was requested from az, never the whole blob
+    ranges = [c for c in az_calls(env) if "download" in c and "--start-range" in c]
+    assert ranges and all(int(c[c.index("--start-range") + 1]) > 0 for c in ranges[:1])
+
+
 def test_blob_default_account_fallback(env, monkeypatch):
     (env.container / "a.txt").write_text("hello\n")
     # exactly one allowlisted account: it is the default when neither url nor account is given

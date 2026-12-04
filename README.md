@@ -36,6 +36,7 @@ Requires Python 3.9 or later. The core uses only the standard library. Optional 
 | `blob.break_lease` | **Write:** break the blob's lease | Same; can be made approval-gated with `--approval-ops blob.break_lease` |
 | `blob.head` | First N lines of a text blob (at most 100) | Downloads only a byte range |
 | `blob.read` | A text blob, up to 1 MB (maximum 5 MB) | Byte-range download |
+| `blob.parquet_stats` | Row count, row groups, schema and per-column min / max / null count / sizes from the parquet footer only (min/max strings cut to 40 chars) | Fetches only the last bytes of the blob, no size cap needed |
 | `blob.parquet` | Schema, row count, row groups and first rows (at most 100); optional columns | Size cap `TALKDISK_MAX_DOWNLOAD_MB` |
 | `delta.info` | Delta table version, schema, partition columns, configuration and recent history | Read from `_delta_log` |
 | `delta.head` | First rows (at most 100) of a Delta table, optionally at a version | Read-only via `deltalake` |
