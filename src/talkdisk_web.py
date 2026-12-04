@@ -170,11 +170,49 @@ def job_detail(root, jid):
     return out
 
 
-def list_schedules(root):
+_run_cache = {}                      # run folder -> summary of a FINISHED schedule run (it never changes again)
+_rows_cache = {}
+
+
+def _run_summary(rdir, n):
+    folder = os.path.join(rdir, n)
+    with _cache_lock:
+        if folder in _run_cache:
+            return _run_cache[folder]
+    res = _read_json(os.path.join(folder, tc.RESULT_FILE))
+    code = tc.read_finished(folder)
+    item = {"run": n, "status": (res or {}).get("status", "running" if code is None else "failed"),
+            "duration_sec": (res or {}).get("duration_sec"), "finish_code": code}
+    if code is not None:
+        with _cache_lock:
+            if len(_run_cache) > 5000:
+                _run_cache.clear()
+            _run_cache[folder] = item
+    return item
+
+
+def _run_rows(folder):
+    """Row count of a run's result: read once for a finished run (result.json can be big, the share slow)."""
+    if folder in _rows_cache:
+        return _rows_cache[folder]
+    res = _read_json(os.path.join(folder, tc.RESULT_FILE))
+    rows = _rows_of(res)[0] if res else None
+    if res and len(_rows_cache) < 20000:
+        _rows_cache[folder] = rows
+    return rows
+
+
+def _run_detail_path(sid, run):
+    return os.path.join(local_dir(), "sched_runs", "%s_%s.json" % (int(sid), run))
+
+
+def list_schedules(root, only=None, alive_agents=None):
+    """All schedules, or just `only` (one id): reading one schedule is a handful of share reads, all of them a lot."""
     sdir = tc.schedules_dir(root)
     out = []
-    alive_agents = [a for a in tc.list_agents(root) if a.get("alive")]
-    for sid in tc.list_ids(sdir):
+    if alive_agents is None:
+        alive_agents = [a for a in tc.list_agents(root) if a.get("alive")]
+    for sid in ([only] if only is not None else tc.list_ids(sdir)):
         folder = tc.id_dir(sdir, sid)
         main = _read_json(os.path.join(folder, tc.MAIN_FILE))
         when = _read_json(os.path.join(folder, tc.SCHEDULE_FILE)) or {}
@@ -198,10 +236,7 @@ def list_schedules(root):
         names = sorted(n for n in os.listdir(rdir) if os.path.isdir(os.path.join(rdir, n)))[-5:] \
             if os.path.isdir(rdir) else []
         for n in reversed(names):
-            res = _read_json(os.path.join(rdir, n, tc.RESULT_FILE))
-            code = tc.read_finished(os.path.join(rdir, n))
-            runs.append({"run": n, "status": (res or {}).get("status", "running" if code is None else "failed"),
-                         "duration_sec": (res or {}).get("duration_sec"), "finish_code": code})
+            runs.append(_run_summary(rdir, n))
         out.append({"id": sid, "op": main.get("op"), "args": _cap_args(main.get("args")), "note": main.get("note"), "timeout": main.get("timeout"),
                     "cron": when.get("cron"), "tz": when.get("tz"), "until": when.get("until"),
                     "status": "removed" if deleted else state.get("status", "pending"), "deleted": deleted,
@@ -219,10 +254,11 @@ _RUN_RE = re.compile(r"^[0-9A-Za-z]{1,32}$")
 MAX_RUNS_LISTED = 100
 
 
-def schedule_detail(root, sid, run=None):
+def schedule_detail(root, sid, run=None, sched=None):
     """One schedule: its input (op + args) and its runs; with `run`, one run's log, error and result metadata.
     Like job_detail, the result DATA (and stdout/stderr) is never returned, only facts about it."""
-    sched = next((x for x in list_schedules(root) if x["id"] == sid), None)
+    if sched is None:
+        sched = next(iter(list_schedules(root, only=sid)), None)
     if sched is None:
         return None
     rdir = os.path.join(tc.id_dir(tc.schedules_dir(root), sid), "runs")
@@ -230,6 +266,9 @@ def schedule_detail(root, sid, run=None):
         folder = os.path.join(rdir, run)
         if not _RUN_RE.match(run) or not os.path.isdir(folder):
             return None
+        cached = _read_json(_run_detail_path(sid, run))      # finished runs are stored locally after the first view
+        if cached:
+            return cached
         res = _read_json(os.path.join(folder, tc.RESULT_FILE))
         code = tc.read_finished(folder)
         out = {"schedule": sid, "run": run, "op": sched["op"], "finish_code": code,
@@ -239,15 +278,14 @@ def schedule_detail(root, sid, run=None):
             out["result_meta"] = {k: v for k, v in res.items() if k not in ("data", "stdout", "stderr")
                                   and not isinstance(v, (dict, list))}
             out["rows"], out["truncated"] = _rows_of(res)
+        if code is not None:
+            os.makedirs(os.path.dirname(_run_detail_path(sid, run)), exist_ok=True)
+            tc.write_json_atomic(_run_detail_path(sid, run), out)
         return out
     names = sorted(n for n in os.listdir(rdir) if os.path.isdir(os.path.join(rdir, n))) if os.path.isdir(rdir) else []
     runs = []
     for n in reversed(names[-MAX_RUNS_LISTED:]):
-        res = _read_json(os.path.join(rdir, n, tc.RESULT_FILE))
-        code = tc.read_finished(os.path.join(rdir, n))
-        rows, _ = _rows_of(res) if res else (None, None)
-        runs.append({"run": n, "status": (res or {}).get("status", "running" if code is None else "failed"),
-                     "duration_sec": (res or {}).get("duration_sec"), "finish_code": code, "rows": rows})
+        runs.append(dict(_run_summary(rdir, n), rows=_run_rows(os.path.join(rdir, n))))
     return dict(sched, runs=runs, runs_total=len(names))
 
 
@@ -289,7 +327,7 @@ def overview(root, role, snap=None):
             "schedules_paused": len([s for s in scheds if s["paused"] and not s.get("deleted")]),
             "schedules_failing": len([s for s in scheds if s.get("last_error") and not s.get("deleted")]),
             "last_agent_error": last_error, "prod_requests_waiting": waiting,
-            "data_source": ("local snapshot written by the agent, %ss old" % snap["age_sec"]) if snap
+            "data_source": ("local snapshot written by the agent, %ss old%s" % (snap["age_sec"], "  (STALE: the agent has not refreshed it, is the share slow?)" if (snap["age_sec"] or 0) > SNAPSHOT_MAX_AGE else "") if snap["age_sec"] is not None else "no snapshot yet: waiting for the agent") if snap
             else "live read of the shared folder (slow on PROD)"}
     try:
         import talkdisk_update
@@ -365,13 +403,26 @@ def write_snapshot(root):
 
 
 def read_snapshot(max_age=SNAPSHOT_MAX_AGE):
-    """Dashboard side: the agent's snapshot with `age_sec`, or None when absent or stale."""
+    """Dashboard side: the agent's snapshot with `age_sec`, or None when absent (or older than `max_age`, if given)."""
     snap = _read_json(os.path.join(local_dir(), SNAPSHOT_FILE))
     age = _age(snap.get("at")) if snap else None
-    if age is None or age > max_age:
+    if age is None or (max_age is not None and age > max_age):
         return None
     snap["age_sec"] = age
     return snap
+
+
+def prod_snapshot():
+    """What the PROD dashboard shows: the agent's local snapshot however old (a slow share makes the agent's pass
+    slow, and falling back to live share reads then made every page load slow too). Before the agent has written
+    its first snapshot: an empty one."""
+    snap = read_snapshot(max_age=None)
+    if snap:
+        return snap
+    return {"at": None, "age_sec": None, "counts": {"queued": 0, "running": 0, "awaiting_approval": 0, "finished": 0},
+            "jobs": [], "schedules": [], "agents": {"agents": [], "alive": 0},
+            "heartbeat": {"alive": False, "heartbeat": None},
+            "last_error": None, "prod_requests": [], "agent_log": []}
 
 
 def dismiss_agent_error(root):
@@ -389,14 +440,26 @@ def dismiss_agent_error(root):
         tc.write_json_atomic(path, snap)
 
 
-def refresh_snapshot_schedules(root):
-    """After a schedule change from the PROD dashboard: re-read the schedules into the local snapshot now, so the
-    tab shows the change at once instead of up to one snapshot interval later (DEV reads the share live)."""
+def refresh_snapshot_schedules(root, sid=None):
+    """After a schedule change from the PROD dashboard: re-read ONLY the changed schedule (not the whole share) into
+    the local snapshot now, so the tab shows it at once instead of up to one snapshot interval later."""
     path = os.path.join(local_dir(), SNAPSHOT_FILE)
     snap = _read_json(path)
-    if snap:
+    if not snap:
+        return
+    if sid is None:
         snap["schedules"] = list_schedules(root)
-        tc.write_json_atomic(path, snap)
+    else:
+        alive = [a for a in (snap.get("agents") or {}).get("agents", []) if a.get("alive")]
+        new = list_schedules(root, only=sid, alive_agents=alive)
+        old = snap.get("schedules") or []
+        if not new:
+            snap["schedules"] = [x for x in old if x["id"] != sid]
+        elif any(x["id"] == sid for x in old):
+            snap["schedules"] = [new[0] if x["id"] == sid else x for x in old]
+        else:
+            snap["schedules"] = sorted(old + new, key=lambda x: (x["deleted"], x["id"]))
+    tc.write_json_atomic(path, snap)
 
 
 def snapshot_loop(root, interval=5.0):
@@ -584,7 +647,7 @@ class Handler(BaseHTTPRequestHandler):
             if not url.path.startswith("/api/"):
                 return self._json({"error": "not found"}, 404)
             name = url.path[5:]
-            snap = read_snapshot() if s.role == "prod" else None      # PROD: local data, not the share
+            snap = prod_snapshot() if s.role == "prod" else None      # PROD: local data only, never the share
             if name == "overview":
                 return self._json(overview(s.root, s.role, snap))
             if name == "jobs":
@@ -593,10 +656,12 @@ class Handler(BaseHTTPRequestHandler):
             if name == "job":
                 jid = int(q["id"])
                 d = _read_json(_detail_path(jid)) if snap else None    # finished jobs: stored locally
-                d = d or job_detail(s.root, jid)
+                d = d or job_detail(s.root, jid)       # only a job not stored yet (still running) goes to the share
                 return self._json(d if d else {"error": "unknown job"}, 200 if d else 404)
             if name == "schedule":   # detail is read from the share on demand (like a job not yet stored locally)
-                d = schedule_detail(s.root, int(q["id"]), q.get("run"))
+                sid = int(q["id"])
+                mine = next((x for x in snap["schedules"] if x["id"] == sid), None) if snap else None
+                d = schedule_detail(s.root, sid, q.get("run"), mine)
                 return self._json(d if d else {"error": "unknown schedule or run"}, 200 if d else 404)
             if name == "schedules":
                 return self._json(snap["schedules"] if snap else list_schedules(s.root))
@@ -786,7 +851,7 @@ def _do_post(self):
         try:   # writes only the schedule's pause switch (control file), same as `dev_client schedule disable/enable`
             sid = int(body.get("id"))
             schedule_set_paused(s.root, sid, bool(body.get("paused")), s.role)
-            refresh_snapshot_schedules(s.root)
+            refresh_snapshot_schedules(s.root, sid)
             return self._json({"ok": True, "id": sid, "paused": bool(body.get("paused"))})
         except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
@@ -810,7 +875,7 @@ def _do_post(self):
                 out = schedule_force_stop(s.root, int(body.get("id")), str(body.get("run") or ""), s.role)
             else:
                 out = schedule_signal(s.root, int(body.get("id")), url.path == "/api/schedule_stop", s.role)
-            refresh_snapshot_schedules(s.root)
+            refresh_snapshot_schedules(s.root, int(body.get("id")))
             return self._json(dict(ok=True, **out))
         except ScheduleConflict as exc:
             return self._json({"error": str(exc)}, 409)
@@ -828,7 +893,7 @@ def _do_post(self):
         try:   # puts the saved definition back (same id); the agent starts it afresh within seconds
             sid = int(body.get("id"))
             until = tc.restore_schedule(s.root, sid)
-            refresh_snapshot_schedules(s.root)
+            refresh_snapshot_schedules(s.root, sid)
             return self._json({"ok": True, "id": sid, "until": until})
         except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
@@ -839,7 +904,7 @@ def _do_post(self):
             sid = int(body.get("id"))
             if not schedule_remove(s.root, sid):
                 return self._json({"error": "schedule %s not found" % sid}, 404)
-            refresh_snapshot_schedules(s.root)
+            refresh_snapshot_schedules(s.root, sid)
             return self._json({"ok": True, "id": sid})
         except (ValueError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
